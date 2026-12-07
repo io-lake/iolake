@@ -1,4 +1,6 @@
-//! Audit export/search (`GET /_admin/audit/events`): tenant-scoped, filterable by api, downloadable as CSV, and 409 when no system bucket is configured.
+//! Audit export/search (`GET /_admin/audit/events`): tenant-scoped, filterable by api,
+//! downloadable as NDJSON or CSV, bounded (range, limit), and 409 when no system bucket
+//! is configured.
 
 use iolake_e2e::{Cluster, Response, http_client};
 use serde_json::{Value, json};
@@ -23,6 +25,7 @@ fn system_bucket_events(c: &Cluster, bucket: &str) -> Vec<Value> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one cluster, one scenario after another
 fn audit_export_is_tenant_scoped_and_filterable() {
     let c = Cluster::start_with_ec_and_args(6, 4, 2, &["--audit-system-bucket", "objectio-audit"]);
 
@@ -93,6 +96,65 @@ fn audit_export_is_tenant_scoped_and_filterable() {
     // CSV download carries the header row.
     let csv = c.request("GET", &q("&format=csv"), &[]);
     assert!(csv.text().starts_with("time,api,method"));
+
+    // The streamed download (no `limit`): every match as NDJSON, scoped too.
+    let stream = |extra: &str| {
+        let r = c.request(
+            "GET",
+            &format!("/_admin/audit/events?from={from}&to={to}{extra}"),
+            &[],
+        );
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(
+            r.header("content-type").as_deref(),
+            Some("application/x-ndjson")
+        );
+        r.text()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).expect("an NDJSON line"))
+            .collect::<Vec<_>>()
+    };
+    let all = stream("");
+    assert!(all.iter().any(|e| e["bucket"] == "acme-logs"));
+    assert!(all.iter().any(|e| e["bucket"] == "globex-logs"));
+    let acme = stream("&tenant=acme");
+    assert!(acme.iter().any(|e| e["bucket"] == "acme-logs"));
+    assert!(!acme.iter().any(|e| e["bucket"] == "globex-logs"));
+    let csv = c.request(
+        "GET",
+        &format!("/_admin/audit/events?from={from}&to={to}&format=csv"),
+        &[],
+    );
+    assert!(csv.text().starts_with("time,api,method"));
+    assert!(csv.text().contains("acme-logs"));
+
+    // `limit` is honoured, and capped rather than trusted.
+    assert_eq!(arr(&q("").replace("limit=1000", "limit=1")).len(), 1);
+    let r = c.request("GET", &q("").replace("limit=1000", "limit=abc"), &[]);
+    assert_eq!(r.status, 400, "{}", r.text());
+
+    // A range is at most 31 days, and must run forwards.
+    for (f, t) in [
+        ("2026-01-01T00:00:00Z", "2026-03-01T00:00:00Z"),
+        ("0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z"),
+        ("2026-02-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+    ] {
+        let r = c.request(
+            "GET",
+            &format!("/_admin/audit/events?from={f}&to={t}&limit=10"),
+            &[],
+        );
+        assert_eq!(r.status, 400, "{f}..{t}: {}", r.text());
+    }
+
+    // Without credentials, nothing.
+    let r = Response::from(
+        http_client()
+            .get(format!("{}{}", c.endpoint, q("")))
+            .send()
+            .expect("request"),
+    );
+    assert!(matches!(r.status, 401 | 403), "anonymous: {}", r.status);
 }
 
 #[test]
@@ -135,7 +197,7 @@ fn console_get(c: &Cluster, session: &str, path: &str) -> Response {
     )
 }
 
-/// A tenant with an admin: the admin's (access_key, secret_key).
+/// A tenant with an admin: the admin's `(access_key, secret_key)`.
 fn tenant_admin(c: &Cluster, tenant: &str) -> (String, String) {
     c.json(
         "POST",
@@ -233,4 +295,25 @@ fn a_tenant_admin_session_never_sees_another_tenant() {
             .all(|e| e["bucket_tenant"] == "acme" || e["principal"]["tenant"] == "acme"),
         "LEAK: acme admin saw an event belonging to no / another tenant"
     );
+
+    // Asking for another tenant is refused, not quietly narrowed, on both the
+    // search and the download.
+    for extra in ["&limit=1000&tenant=globex", "&tenant=globex"] {
+        let r = console_get(
+            &c,
+            &session,
+            &format!("/_admin/audit/events?from={from}&to={to}{extra}"),
+        );
+        assert_eq!(r.status, 403, "acme admin asking for globex: {}", r.text());
+    }
+
+    // The download is scoped the same way as the search.
+    let r = console_get(
+        &c,
+        &session,
+        &format!("/_admin/audit/events?from={from}&to={to}"),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.text().contains("acme-b"));
+    assert!(!r.text().contains("globex-b"), "LEAK in the download");
 }

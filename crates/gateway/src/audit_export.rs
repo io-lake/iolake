@@ -1,7 +1,14 @@
 //! Audit export and search: read the system audit bucket's hourly NDJSON over a time range, filter by api/tenant/text, and return NDJSON or CSV, scoped to the caller's tenant.
+//!
+//! Bounded on every axis a tenant admin controls: the range is at most
+//! [`MAX_RANGE_DAYS`], a search returns at most [`MAX_LIMIT`] events, at most
+//! [`MAX_EXPORTS`] downloads run at once per gateway, and a download stops
+//! reading when its client goes. A read that fails is never skipped: a search
+//! answers 503, and a download ends with an error so the client sees it is
+//! incomplete.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::Json;
 use axum::body::Body;
@@ -18,8 +25,24 @@ use crate::s3::AppState;
 const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 /// Keys listed per hour prefix in one page.
 const LIST_PAGE: u32 = 1000;
-/// The search view's default cap when `limit` is not given.
+/// The search view's default cap when `limit` is given without a value.
 const DEFAULT_LIMIT: usize = 1000;
+/// The most events one search returns.
+const MAX_LIMIT: usize = 10_000;
+/// The longest range one request may cover.
+const MAX_RANGE_DAYS: i64 = 31;
+/// Downloads running at once on one gateway.
+const MAX_EXPORTS: usize = 4;
+/// Hours read before `from`: an object is keyed by the hour of its batch's
+/// first event, so events of one hour can sit in the previous hour's object.
+const LOOKBACK_HOURS: i64 = 1;
+
+static EXPORTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_EXPORTS)));
+
+/// Reading the system bucket failed: the answer would be incomplete.
+#[derive(Debug)]
+struct ReadFailed(String);
 
 /// `GET /_admin/audit/events`: with `limit`, a JSON array of the newest matches (console search); without it, a streamed NDJSON/CSV download.
 pub async fn admin_audit_events(
@@ -44,7 +67,7 @@ pub async fn admin_audit_events(
     let Some(bucket) = state.audit_system_bucket.clone() else {
         return error(
             StatusCode::CONFLICT,
-            "audit export requires the gateway's --audit-system-bucket",
+            "audit export needs the system audit bucket: start the gateway with --audit-system-bucket and --audit-spool",
         );
     };
 
@@ -58,6 +81,12 @@ pub async fn admin_audit_events(
     if from > to {
         return error(StatusCode::BAD_REQUEST, "from must not be after to");
     }
+    if to - from > chrono::Duration::days(MAX_RANGE_DAYS) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            &format!("the range may cover at most {MAX_RANGE_DAYS} days"),
+        );
+    }
 
     let filter = Filter {
         scope: admin.tenant,
@@ -69,65 +98,127 @@ pub async fn admin_audit_events(
         from,
         to,
     };
-    let limit = params.get("limit").and_then(|l| l.parse::<usize>().ok());
     let csv = params.get("format").is_some_and(|f| f == "csv");
 
-    if let Some(limit) = limit.or(params.contains_key("limit").then_some(DEFAULT_LIMIT)) {
-        search(&state, &bucket, &filter, limit, csv).await
+    if let Some(limit) = params.get("limit") {
+        let limit = if limit.is_empty() {
+            DEFAULT_LIMIT
+        } else {
+            match limit.parse::<usize>() {
+                Ok(n) if n > 0 => n.min(MAX_LIMIT),
+                _ => return error(StatusCode::BAD_REQUEST, "limit must be a positive number"),
+            }
+        };
+        match search(&state, &bucket, &filter, limit).await {
+            Ok(hits) if csv => {
+                let mut out = String::from(CSV_HEADER);
+                for v in &hits {
+                    out.push_str(&csv_row(v));
+                }
+                text_response("text/csv", out)
+            }
+            Ok(hits) => Json(hits).into_response(),
+            Err(ReadFailed(e)) => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!("the audit log could not be read in full: {e}"),
+            ),
+        }
     } else {
-        stream_export(Arc::clone(&state), bucket, filter, csv)
+        let Ok(permit) = Arc::clone(&EXPORTS).try_acquire_owned() else {
+            let mut r = error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!(
+                    "{MAX_EXPORTS} audit exports are already running on this gateway; retry shortly"
+                ),
+            );
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+            return r;
+        };
+        stream_export(Arc::clone(&state), bucket, filter, csv, permit)
     }
 }
 
-/// Console search: scan newest hour first, collect up to `limit` matches newest-first (bounded, so safe to buffer).
+/// Console search: the newest `limit` matches, newest first. Hours are read
+/// newest first; once `limit` is reached, one more hour is read (it can hold
+/// events of the hour after it), then the matches are sorted and cut.
 async fn search(
     state: &Arc<AppState>,
     bucket: &str,
     filter: &Filter,
     limit: usize,
-    csv: bool,
-) -> Response {
+) -> Result<Vec<Value>, ReadFailed> {
     let mut hits: Vec<Value> = Vec::new();
-    'hours: for hour in hour_prefixes(filter.from, filter.to).into_iter().rev() {
-        let mut keys = list_hour(state, bucket, &hour).await;
-        keys.reverse();
-        for key in keys {
-            let Some(body) = read_object(state, bucket, &key).await else {
-                continue;
-            };
-            for raw in body.split(|b| *b == b'\n').rev() {
-                if let Some(v) = filter.keep(raw) {
-                    hits.push(v);
-                    if hits.len() >= limit {
-                        break 'hours;
-                    }
-                }
+    let mut extra_hours: Option<i64> = None;
+    for hour in hour_prefixes(filter.from, filter.to).into_iter().rev() {
+        if let Some(n) = extra_hours.as_mut() {
+            if *n == 0 {
+                break;
+            }
+            *n -= 1;
+        }
+        for key in list_hour(state, bucket, &hour).await? {
+            let body = read_object(state, bucket, &key).await?;
+            hits.extend(
+                body.split(|b| *b == b'\n')
+                    .filter_map(|raw| filter.keep(raw)),
+            );
+            // Keep only the newest `limit` as it goes: memory stays at about
+            // twice `limit` events, however many the range matches.
+            if hits.len() >= 2 * limit {
+                newest_first(&mut hits, limit);
             }
         }
-    }
-    hits.sort_by(|a, b| b["time"].as_str().cmp(&a["time"].as_str()));
-    if csv {
-        let mut out = String::from(CSV_HEADER);
-        for v in &hits {
-            out.push_str(&csv_row(v));
+        if extra_hours.is_none() && hits.len() >= limit {
+            extra_hours = Some(LOOKBACK_HOURS);
         }
-        text_response("text/csv", out)
-    } else {
-        Json(hits).into_response()
     }
+    newest_first(&mut hits, limit);
+    Ok(hits)
 }
 
-/// Download: stream every match across the range, object by object, so memory is bounded by one object not the whole range.
-fn stream_export(state: Arc<AppState>, bucket: String, filter: Filter, csv: bool) -> Response {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+/// Sort events newest first and keep the first `limit`.
+fn newest_first(hits: &mut Vec<Value>, limit: usize) {
+    hits.sort_by(|a, b| b["time"].as_str().cmp(&a["time"].as_str()));
+    hits.truncate(limit);
+}
+
+/// Download: every match across the range, object by object. What it holds
+/// is bounded by one object read plus the matches of two queued ones. It stops
+/// when the client goes, and a failed read ends the body with an error, so the
+/// client sees a broken transfer rather than a complete-looking file.
+fn stream_export(
+    state: Arc<AppState>,
+    bucket: String,
+    filter: Filter,
+    csv: bool,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(2);
     tokio::spawn(async move {
-        if csv {
-            let _ = tx.send(Ok(CSV_HEADER.as_bytes().to_vec())).await;
+        let _permit = permit;
+        if csv && tx.send(Ok(CSV_HEADER.as_bytes().to_vec())).await.is_err() {
+            return;
         }
+        let failed = |e: ReadFailed| Err(std::io::Error::other(e.0));
         for hour in hour_prefixes(filter.from, filter.to) {
-            for key in list_hour(&state, &bucket, &hour).await {
-                let Some(body) = read_object(&state, &bucket, &key).await else {
-                    continue;
+            let keys = match list_hour(&state, &bucket, &hour).await {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = tx.send(failed(e)).await;
+                    return;
+                }
+            };
+            for key in keys {
+                if tx.is_closed() {
+                    return; // client hung up
+                }
+                let body = match read_object(&state, &bucket, &key).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = tx.send(failed(e)).await;
+                        return;
+                    }
                 };
                 let mut chunk = Vec::new();
                 for raw in body.split(|b| *b == b'\n') {
@@ -209,9 +300,11 @@ impl Filter {
     }
 }
 
-/// The hour-prefix keys (`2026-11-08T13`) covering `[from, to]`, inclusive.
+/// The hour prefixes (`2026/11/08/13`) whose objects can hold events of
+/// `[from, to]`: from [`LOOKBACK_HOURS`] before `from`'s hour to `to`'s.
 fn hour_prefixes(from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<String> {
     let mut out = Vec::new();
+    let from = from - chrono::Duration::hours(LOOKBACK_HOURS);
     let mut h = from
         .with_minute(0)
         .and_then(|t| t.with_second(0))
@@ -225,7 +318,11 @@ fn hour_prefixes(from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<String> {
 }
 
 /// Every object key under one hour prefix, paging through truncation.
-async fn list_hour(state: &Arc<AppState>, bucket: &str, hour: &str) -> Vec<String> {
+async fn list_hour(
+    state: &Arc<AppState>,
+    bucket: &str,
+    hour: &str,
+) -> Result<Vec<String>, ReadFailed> {
     let prefix = format!("{hour}/");
     let mut client = state.meta_client.clone();
     let mut keys = Vec::new();
@@ -242,7 +339,7 @@ async fn list_hour(state: &Arc<AppState>, bucket: &str, hour: &str) -> Vec<Strin
                 "",
             )
             .await;
-        let Ok(page) = r else { break };
+        let page = r.map_err(|e| ReadFailed(format!("listing {hour}/: {e}")))?;
         keys.extend(page.objects.into_iter().map(|o| o.key));
         if page.is_truncated {
             token = page.next_continuation_token;
@@ -253,11 +350,17 @@ async fn list_hour(state: &Arc<AppState>, bucket: &str, hour: &str) -> Vec<Strin
             break;
         }
     }
-    keys
+    Ok(keys)
 }
 
-/// Read one system-bucket object through the normal object path; `None` on any non-200 or oversize body.
-async fn read_object(state: &Arc<AppState>, bucket: &str, key: &str) -> Option<Vec<u8>> {
+/// Read one system-bucket object through the normal object path. An object
+/// deleted since it was listed (retention) is empty; any other failure, or a
+/// body over [`MAX_OBJECT_BYTES`], is an error.
+async fn read_object(
+    state: &Arc<AppState>,
+    bucket: &str,
+    key: &str,
+) -> Result<Vec<u8>, ReadFailed> {
     let resp = crate::s3::get_object(
         State(Arc::clone(state)),
         axum::extract::Path((bucket.to_string(), key.to_string())),
@@ -265,13 +368,15 @@ async fn read_object(state: &Arc<AppState>, bucket: &str, key: &str) -> Option<V
         HeaderMap::new(),
     )
     .await;
-    if resp.status() != StatusCode::OK {
-        return None;
+    match resp.status() {
+        StatusCode::OK => {}
+        StatusCode::NOT_FOUND => return Ok(Vec::new()),
+        s => return Err(ReadFailed(format!("reading {key}: {s}"))),
     }
     axum::body::to_bytes(resp.into_body(), MAX_OBJECT_BYTES)
         .await
-        .ok()
         .map(|b| b.to_vec())
+        .map_err(|e| ReadFailed(format!("reading {key}: {e}")))
 }
 
 const CSV_HEADER: &str = "time,api,method,path,status,action,bucket,key,bucket_tenant,principal_tenant,principal_user_id,principal_auth,source_ip,error_code,request_bytes,response_bytes,duration_ms,complete,request_id\n";
@@ -313,12 +418,19 @@ fn csv_row(v: &Value) -> String {
     row
 }
 
-/// A CSV field, quoted when it holds a comma, quote or newline.
+/// A CSV field, quoted when it holds a comma, quote or newline. A field a
+/// spreadsheet would run as a formula (a key or a user name starting with
+/// `=`, `+`, `-`, `@`, a tab or a carriage return) gets a leading `'`.
 fn csv_escape(s: &str) -> String {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{s}")
+    } else {
+        s.to_string()
+    };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        s.to_string()
+        s
     }
 }
 
@@ -355,6 +467,7 @@ mod tests {
         assert_eq!(
             got,
             vec![
+                "2026/11/08/21",
                 "2026/11/08/22",
                 "2026/11/08/23",
                 "2026/11/09/00",
@@ -364,9 +477,9 @@ mod tests {
     }
 
     #[test]
-    fn a_single_hour_range_is_one_prefix() {
+    fn a_single_hour_range_reads_it_and_the_hour_before() {
         let got = hour_prefixes(dt("2026-11-08T12:00:00Z"), dt("2026-11-08T12:59:59Z"));
-        assert_eq!(got, vec!["2026/11/08/12"]);
+        assert_eq!(got, vec!["2026/11/08/11", "2026/11/08/12"]);
     }
 
     fn event(tenant_bucket: &str, principal_tenant: &str, api: &str, time: &str) -> Vec<u8> {
@@ -456,5 +569,17 @@ mod tests {
         assert_eq!(csv_escape("plain"), "plain");
         assert_eq!(csv_escape("a,b"), "\"a,b\"");
         assert_eq!(csv_escape("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn csv_defuses_spreadsheet_formulas() {
+        assert_eq!(
+            csv_escape("=HYPERLINK(\"x\")"),
+            "\"'=HYPERLINK(\"\"x\"\")\""
+        );
+        assert_eq!(csv_escape("+1"), "'+1");
+        assert_eq!(csv_escape("-cmd"), "'-cmd");
+        assert_eq!(csv_escape("@sum"), "'@sum");
+        assert_eq!(csv_escape("photos/a-b"), "photos/a-b");
     }
 }

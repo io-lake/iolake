@@ -1134,7 +1134,11 @@ pub async fn run(
         trusted_proxies,
         auth_state: Arc::clone(&auth_state),
         auditor: Arc::clone(&auditor),
-        audit_system_bucket: args.audit_system_bucket.clone(),
+        // Only when the auditor writes it: it needs the spool.
+        audit_system_bucket: args
+            .audit_system_bucket
+            .clone()
+            .filter(|b| !b.is_empty() && args.audit_spool.is_some()),
         pack_cache: crate::packs::PackCache::default(),
         replication: crate::replication::Replication::default(),
         admission: Arc::clone(&admission),

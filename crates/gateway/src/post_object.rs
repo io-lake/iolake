@@ -65,6 +65,8 @@ pub struct PostObjectState {
     /// `false` under `--no-auth`: a signed form is still checked, but an
     /// upload isn't authorized (as nothing else is).
     pub auth_enabled: bool,
+    /// The bucket and tenant request rate limits, as on every other S3 request.
+    pub rate_limit: Arc<crate::ratelimit::RateLimitState>,
 }
 
 fn bad_request(code: &str, message: &str) -> Response {
@@ -903,6 +905,12 @@ async fn upload(
         .await
     {
         return Err(denied);
+    }
+
+    // A form upload is held to the bucket's and tenant's rate limits like any
+    // other request: checked once the form is authorized, before its file is read.
+    if let Some(refused) = state.rate_limit.check(bucket).await {
+        return Err(refused);
     }
 
     // Only now is the file read, and no further than allowed.

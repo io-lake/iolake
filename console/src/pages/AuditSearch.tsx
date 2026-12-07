@@ -68,7 +68,11 @@ export default function AuditSearch({ systemAdmin = false }: { systemAdmin?: boo
     <div className="flex flex-col gap-4">
       <PageHeader
         title="Audit"
-        description="Search the audit log over a time range and export it. Limited to your tenant."
+        description={
+          systemAdmin
+            ? "Search the audit log over a time range and export it, for every tenant or one."
+            : "Search your tenant's audit log over a time range and export it."
+        }
       />
 
       <div className="bg-surface border border-border rounded-card p-4 flex flex-wrap items-end gap-3">

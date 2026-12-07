@@ -79,10 +79,22 @@ fn decode(segment: &str) -> String {
 
 /// Is `name` present as a query parameter? S3 sub-resources are signalled by
 /// presence alone (`?uploads`, `?policy`), so the value is irrelevant.
+///
+/// The name is decoded as the handlers' `Query` extractor decodes it (`+` is a
+/// space, then percent-escapes), so a sub-resource spelled `%70olicy` is the
+/// `policy` the handler will act on. `s3::plain_query_names_layer` refuses
+/// such a request before it gets here; this keeps the two readings the same
+/// wherever `classify` is called from.
 fn has(query: &str, name: &str) -> bool {
-    query
-        .split('&')
-        .any(|pair| pair.split('=').next().unwrap_or("") == name)
+    query.split('&').any(|pair| {
+        let raw = pair.split('=').next().unwrap_or("");
+        if raw.contains(['%', '+']) {
+            let spaced = raw.replace('+', " ");
+            String::from_utf8_lossy(&urlencoding::decode_binary(spaced.as_bytes())) == name
+        } else {
+            raw == name
+        }
+    })
 }
 
 /// Map an incoming request onto the S3 action and resource it needs.
@@ -1428,6 +1440,34 @@ mod tests {
         );
         assert!(has("a=1&uploads&b=2", "uploads"));
         assert!(!has("uploadsX=1", "uploads"));
+    }
+
+    /// A sub-resource is the one the handler will see: its extractor decodes
+    /// the name, so `?%70olicy` is `?policy`, not a bucket creation.
+    #[test]
+    fn an_escaped_sub_resource_name_is_the_sub_resource() {
+        assert!(has("%70olicy", "policy"));
+        assert!(has("a=1&%6cifecycle=", "lifecycle"));
+        assert!(!has("%70olicyX", "policy"));
+        for (method, path, query, action) in [
+            (Method::PUT, "/b", "%70olicy", "s3:PutBucketPolicy"),
+            (
+                Method::PUT,
+                "/b",
+                "%6Cifecycle=",
+                "s3:PutLifecycleConfiguration",
+            ),
+            (Method::PUT, "/b", "%76ersioning", "s3:PutBucketVersioning"),
+            (Method::DELETE, "/b", "%70olicy", "s3:DeleteBucketPolicy"),
+            (Method::GET, "/b", "%70olicy", "s3:GetBucketPolicy"),
+            (Method::PUT, "/b/k", "%74agging", "s3:PutObjectTagging"),
+        ] {
+            assert_eq!(
+                check_of(method.clone(), path, query).0,
+                action,
+                "{method} {path}?{query}"
+            );
+        }
     }
 
     #[test]

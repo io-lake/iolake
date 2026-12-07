@@ -1699,6 +1699,10 @@ pub async fn run(
             Arc::clone(&post_object_state),
             post_object::post_object_layer,
         ))
+        // Ahead of everything that reads the query: a parameter name written
+        // with an escape is refused, so no layer and the handler can disagree
+        // on what the request names.
+        .layer(middleware::from_fn(s3::plain_query_names_layer))
         // CORS outermost: preflights are never signed, and a browser needs
         // the headers on every answer, refusals included.
         .layer(middleware::from_fn_with_state(

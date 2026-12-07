@@ -380,6 +380,40 @@ fn unanswered_bucket_subresource(query: &str) -> Option<&str> {
     })
 }
 
+/// The first query parameter whose *name* is written with an escape (`%xx`,
+/// or `+` for a space), if any.
+fn escaped_query_name(query: &str) -> Option<&str> {
+    query
+        .split('&')
+        .map(|pair| pair.split('=').next().unwrap_or_default())
+        .find(|name| name.contains(['%', '+']))
+}
+
+/// Refuse a request whose query names a parameter with an escape: `400
+/// InvalidArgument`.
+///
+/// What a request does is decided from its query in several places that read
+/// the raw string (authorization, admission, the sub-resource check, metrics,
+/// audit), and then by the handler, whose extractor decodes it. A name spelled
+/// `%70olicy` was `policy` to the handler and nothing to the rest: a request
+/// authorized as one action ran as another. No S3 parameter name needs an
+/// escape (they are letters, digits, `-`, `_` and `.`, which `SigV4` forbids
+/// encoding), so such a request is refused before anything reads it, and
+/// every reader sees the names the handler does. Values are untouched.
+pub async fn plain_query_names_layer(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some(name) = request.uri().query().and_then(escaped_query_name) {
+        return S3Error::xml_response(
+            "InvalidArgument",
+            &format!("The query parameter name {name} must not be percent-encoded"),
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    next.run(request).await
+}
+
 /// Refuse a request naming an unimplemented sub-resource: `501
 /// NotImplemented`, said plainly, rather than doing something else.
 pub async fn unsupported_subresource_layer(

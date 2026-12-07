@@ -1029,7 +1029,15 @@ impl Cluster {
         path: &str,
         body: &[u8],
     ) -> Result<Response, reqwest::Error> {
-        self.send_inner(method, path, body, &self.access_key, &self.secret_key, &[])
+        self.send_inner(
+            method,
+            path,
+            body,
+            &self.access_key,
+            &self.secret_key,
+            &[],
+            None,
+        )
     }
 
     fn request_inner(
@@ -1041,10 +1049,44 @@ impl Cluster {
         secret_key: &str,
         extra_headers: &[(&str, &str)],
     ) -> Response {
-        self.send_inner(method, path, body, access_key, secret_key, extra_headers)
-            .expect("request")
+        self.send_inner(
+            method,
+            path,
+            body,
+            access_key,
+            secret_key,
+            extra_headers,
+            None,
+        )
+        .expect("request")
     }
 
+    /// As [`Self::request_as`], but the query that goes on the wire is
+    /// `wire_query`, byte for byte, while the signature is over `path`'s own
+    /// query. For a request spelled in a way no SDK would (a parameter name
+    /// percent-encoded), signed as the server canonicalizes it.
+    pub fn request_as_with_wire_query(
+        &self,
+        method: &str,
+        path: &str,
+        wire_query: &str,
+        body: &[u8],
+        access_key: &str,
+        secret_key: &str,
+    ) -> Response {
+        self.send_inner(
+            method,
+            path,
+            body,
+            access_key,
+            secret_key,
+            &[],
+            Some(wire_query),
+        )
+        .expect("request")
+    }
+
+    #[allow(clippy::too_many_arguments)] // one private signer behind the public request helpers
     fn send_inner(
         &self,
         method: &str,
@@ -1053,6 +1095,7 @@ impl Cluster {
         access_key: &str,
         secret_key: &str,
         extra_headers: &[(&str, &str)],
+        wire_query: Option<&str>,
     ) -> Result<Response, reqwest::Error> {
         let payload_hash = hex::encode(Sha256::digest(body));
         let host = self.host();
@@ -1108,10 +1151,10 @@ impl Cluster {
         let mut req = client
             .request(
                 method.parse().expect("method"),
-                if query.is_empty() {
-                    format!("{}{escaped_path}", self.endpoint)
-                } else {
-                    format!("{}{escaped_path}?{}", self.endpoint, canonical_query(query))
+                match wire_query {
+                    Some(wire) => format!("{}{escaped_path}?{wire}", self.endpoint),
+                    None if query.is_empty() => format!("{}{escaped_path}", self.endpoint),
+                    None => format!("{}{escaped_path}?{}", self.endpoint, canonical_query(query)),
                 },
             )
             .header("X-Amz-Date", &amz_date)

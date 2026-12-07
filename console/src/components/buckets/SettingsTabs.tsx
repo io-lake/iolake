@@ -219,7 +219,7 @@ function RateLimitCard({ bucket }: { bucket: string }) {
   return (
     <SettingCard
       title="Request rate limit"
-      description="Caps this bucket's requests per second (per gateway) so one bucket can't crowd out the rest. Over the limit, the gateway answers 429. 0 = no limit."
+      description="Caps this bucket's requests per second (per gateway) so one bucket can't crowd out the rest. Over the limit, requests are refused with 503 SlowDown, which S3 clients retry with backoff. 0 = no limit."
     >
       <div className="grid grid-cols-2 gap-3">
         <Input

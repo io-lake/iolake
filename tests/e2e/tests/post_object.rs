@@ -650,3 +650,32 @@ fn a_form_upload_gets_the_buckets_default_encryption_and_cors() {
         Some("https://app.example.com")
     );
 }
+
+/// A form upload is held to the bucket's request rate limit like a PUT: over
+/// it, `503 SlowDown` before the file is read, and nothing is stored.
+#[test]
+fn a_form_upload_is_held_to_the_buckets_rate_limit() {
+    let c = Cluster::start();
+    c.request("PUT", "/forms", &[]).expect(200);
+    c.json(
+        "PUT",
+        "/_admin/buckets/forms/rate-limit",
+        json!({"rps": 1, "burst": 1}),
+    )
+    .expect(204);
+    let form = |key: &str| signed(admin(&c), LATER, &under("forms", "u/"), &[("key", key)]);
+
+    let r = post(&c, "forms", &form("u/first"), "a.txt", b"first");
+    assert_eq!(r.status, 204, "{}", r.text());
+    let r = post(&c, "forms", &form("u/second"), "b.txt", b"second");
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert_eq!(code(&r), "SlowDown");
+    assert!(r.header("retry-after").is_some(), "Retry-After");
+    assert_eq!(r.header("x-ratelimit-scope").as_deref(), Some("bucket"));
+
+    // Lift the limit to look: only the first was stored.
+    c.json("PUT", "/_admin/buckets/forms/rate-limit", json!({"rps": 0}))
+        .expect(204);
+    c.request("GET", "/forms/u/first", b"").expect(200);
+    c.request("GET", "/forms/u/second", b"").expect(404);
+}

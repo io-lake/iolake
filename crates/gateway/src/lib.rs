@@ -1646,11 +1646,12 @@ pub async fn run(
         sts: Arc::clone(&sts_state),
     });
 
+    let rate_limit_state = ratelimit::RateLimitState::new(Arc::clone(&state));
     let post_object_state = Arc::new(post_object::PostObjectState {
         app: Arc::clone(&state),
         auth_enabled: !args.no_auth,
+        rate_limit: Arc::clone(&rate_limit_state),
     });
-    let rate_limit_state = ratelimit::RateLimitState::new(Arc::clone(&state));
 
     // S3-side layer stack (chunked-decode + body limit + optional SigV4 auth).
     let build_s3_protected = || {

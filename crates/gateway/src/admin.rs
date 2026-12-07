@@ -1386,8 +1386,9 @@ pub async fn admin_update_tenant(
         .await
     {
         Ok(resp) => {
-            // Disabling (or enabling) holds on this gateway at once.
+            // Disabling (or enabling), and a new rate limit, hold on this gateway at once.
             state.auth_state.forget_tenant(&name);
+            crate::authz::forget_tenant_rate_limit(&state, &name);
             Json(resp.into_inner().tenant.map(|t| tenant_to_json(&t))).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, e.message().to_string()).into_response(),

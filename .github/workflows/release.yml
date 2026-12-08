@@ -90,6 +90,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.existing.outputs.tag || steps.tag.outputs.tag }}
+      platforms: ${{ steps.platforms.outputs.platforms }}
     steps:
       - name: Validate version
         run: |
@@ -167,6 +168,39 @@ jobs:
           git push origin "v${{ inputs.version }}"
           echo "tag=v${{ inputs.version }}" >> "$GITHUB_OUTPUT"
 
+      # The platforms iolake-aio is built for, as build-binaries' matrix.
+      #
+      # io-uring = the async I/O backend (see
+      # storage-io-levels.md); grep-pcre2 = the optional PCRE2
+      # pattern engine. (ISA-L erasure coding is in every build.)
+      #
+      # grep-hyperscan is deliberately NOT here. It links
+      # libhs.so.5 dynamically, and nothing ships Hyperscan by
+      # default — so the v0.0.1 linux-amd64 binary downloaded
+      # from the release failed on startup with
+      #   error while loading shared libraries: libhs.so.5
+      # on any machine that had not installed libhyperscan-dev.
+      # It was the only NEEDED entry that differed from the
+      # arm64 build, which ran fine. A download nobody can run
+      # is worse than one without an optional accelerator;
+      # Hyperscan is still available when building from source.
+      #
+      # io-uring is Linux-only; hyperscan needs Vectorscan on
+      # arm (follow-up — validate crate support first).
+      #
+      # A release goes out without the macOS binary when asked to:
+      # 0.1.0-rc.5 did, as no hosted macOS runner could build ISA-L's
+      # arm64 assembly. The Linux binaries, the image and the chart
+      # are what production runs.
+      - name: Platforms to build
+        id: platforms
+        run: |
+          LINUX='{"platform":"linux-amd64","target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04","features":"io-uring,grep-pcre2","container":"almalinux:8"},
+                 {"platform":"linux-arm64","target":"aarch64-unknown-linux-gnu","os":"ubuntu-24.04-arm","features":"io-uring,grep-pcre2","container":"almalinux:8"}'
+          MACOS='{"platform":"darwin-arm64","target":"aarch64-apple-darwin","os":"macos-15","features":""}'
+          if [ "${{ inputs.macos }}" = true ]; then LIST="[$LINUX,$MACOS]"; else LIST="[$LINUX]"; fi
+          echo "platforms=$(echo "$LIST" | jq -c .)" >> "$GITHUB_OUTPUT"
+
   # ------------------------------------------------------------
   # 2. Build the iolake-aio binary per platform.
   #
@@ -203,43 +237,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux-amd64
-            target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            # io-uring = the async I/O backend (see
-            # storage-io-levels.md); grep-pcre2 = the optional PCRE2
-            # pattern engine. (ISA-L erasure coding is in every build.)
-            #
-            # grep-hyperscan is deliberately NOT here. It links
-            # libhs.so.5 dynamically, and nothing ships Hyperscan by
-            # default — so the v0.0.1 linux-amd64 binary downloaded
-            # from the release failed on startup with
-            #   error while loading shared libraries: libhs.so.5
-            # on any machine that had not installed libhyperscan-dev.
-            # It was the only NEEDED entry that differed from the
-            # arm64 build, which ran fine. A download nobody can run
-            # is worse than one without an optional accelerator;
-            # Hyperscan is still available when building from source.
-            features: "io-uring,grep-pcre2"
-            container: almalinux:8
-          - platform: linux-arm64
-            target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            # io-uring is Linux-only; hyperscan needs Vectorscan on
-            # arm (follow-up — validate crate support first).
-            features: "io-uring,grep-pcre2"
-            container: almalinux:8
-          - platform: darwin-arm64
-            target: aarch64-apple-darwin
-            os: macos-15
-            features: ""
-        # A release goes out without the macOS binary when asked to:
-        # 0.1.0-rc.5 did, as no hosted macOS runner could build ISA-L's
-        # arm64 assembly. The Linux binaries, the image and the chart
-        # are what production runs.
-        exclude:
-          - platform: ${{ !inputs.macos && 'darwin-arm64' || 'none' }}
+        # From the prepare job: a matrix's own `exclude` cannot drop an
+        # `include` entry, and a job's `if` cannot read the matrix.
+        include: ${{ fromJSON(needs.prepare.outputs.platforms) }}
     runs-on: ${{ matrix.os }}
     # null (macOS) runs on the runner itself.
     container: ${{ matrix.container || null }}

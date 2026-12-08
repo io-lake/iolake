@@ -33,7 +33,7 @@ The all-in-one binary runs meta, an OSD and the gateway in one process,
 for a laptop, a demo or a smoke test (not for production):
 
 ```sh
-VERSION=v0.1.0-rc.4
+VERSION=v0.1.0-rc.5
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')            # linux | darwin
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 curl -L -o iolake-aio \
@@ -56,7 +56,7 @@ For a cluster, use the Helm chart and the image
 `ghcr.io/io-lake/iolake:<tag>`:
 
 ```sh
-helm install iolake oci://ghcr.io/io-lake/charts/iolake --version 0.1.0-rc.4 -f values.yaml
+helm install iolake oci://ghcr.io/io-lake/charts/iolake --version 0.1.0-rc.5 -f values.yaml
 ```
 
 Installation, administration and the APIs are covered in the

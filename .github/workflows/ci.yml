@@ -547,7 +547,7 @@ jobs:
   aio-macos:
     name: aio (macOS)
     if: github.event_name != 'pull_request'
-    runs-on: macos-14
+    runs-on: macos-15
     # The release builds iolake-aio for macOS too, and nothing else here
     # compiles for it: 0.1.0-rc.3's release stopped at that build, after
     # its tag, images and chart were out, on a libc type that is u64 on

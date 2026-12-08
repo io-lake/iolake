@@ -12,6 +12,8 @@
 #        - prerelease: tick if this is an RC / beta
 #   Dispatching without step 1 fails at the push: the bump commit it would
 #   make is refused by main's rules, and nothing is tagged or built.
+#   A run that fails after tagging is finished by dispatching the same
+#   version again: it builds from the tag already there.
 #   3. After it is out, a PR setting main to the next release with "-dev"
 #      (after 0.1.0-rc.1: 0.1.0-dev). The rolling-upgrade test refuses to
 #      upgrade a release to itself, so main must never carry a released
@@ -81,7 +83,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
-      tag: ${{ steps.tag.outputs.tag }}
+      tag: ${{ steps.existing.outputs.tag || steps.tag.outputs.tag }}
     steps:
       - name: Validate version
         run: |
@@ -97,17 +99,38 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Fail if tag already exists
+      # A run that tagged and then failed in a build is finished by
+      # dispatching the same version again: the tag is kept, and every
+      # job below builds from it. Once the release is published, the
+      # version is taken.
+      - name: Resume from an existing tag, unless it is released
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if git rev-parse "v${{ inputs.version }}" >/dev/null 2>&1; then
-            echo "::error::tag v${{ inputs.version }} already exists"
+          TAG="v${{ inputs.version }}"
+          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "resume=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "::error::$TAG is already released"
             exit 1
           fi
+          if ! git show "$TAG:Cargo.toml" | grep -qx 'version = "${{ inputs.version }}"'; then
+            echo "::error::tag $TAG exists and its Cargo.toml is not at ${{ inputs.version }}"
+            exit 1
+          fi
+          echo "tag $TAG exists with no release: building from it"
+          echo "resume=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust (for cargo update)
+        if: steps.existing.outputs.resume != 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Bump workspace version
+        if: steps.existing.outputs.resume != 'true'
         run: |
           # [workspace.package].version is the single source of truth
           # for every crate (all crates use version.workspace = true).
@@ -118,6 +141,7 @@ jobs:
           cargo update --workspace
 
       - name: Commit, tag, push
+        if: steps.existing.outputs.resume != 'true'
         id: tag
         run: |
           git config user.name  "iolake-release-bot"
@@ -202,7 +226,7 @@ jobs:
             container: almalinux:8
           - platform: darwin-arm64
             target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             features: ""
     runs-on: ${{ matrix.os }}
     # null (macOS) runs on the runner itself.

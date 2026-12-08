@@ -17,6 +17,7 @@ ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no fixed version; it is used across the workspace for timestamps, and moving off it is its own change" },
     { id = "RUSTSEC-2026-0194", reason = "quick-xml: fixed in 0.41, whose reader hands entity references over as separate events; the S3 XML parsers have to be ported to that, not just recompiled" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml, as above; NsReader is not used" },
+    { id = "RUSTSEC-2026-0258", reason = "h2: fixed in 0.4.16, but from there on the gateway takes a connection h2 closed on our side for an OSD that is down (osd_pool's a_connection_closed_by_our_side_is_not_the_osd_down fails every time); h2 stays at 0.4.13 until that is handled" },
     { id = "RUSTSEC-2026-0600", reason = "kube's openssl-tls connector; kube is built with rustls-tls only" },
 ]
 

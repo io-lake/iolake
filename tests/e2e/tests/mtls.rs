@@ -32,7 +32,18 @@ fn refused(r: Result<(), String>) -> bool {
     r.is_err_and(|e| !e.contains("FailedPrecondition") && !e.contains("PermissionDenied"))
 }
 
+/// How long one attempt of [`call`] waits before it is made again on a
+/// new connection.
+const ATTEMPT: Duration = Duration::from_secs(4);
+
 /// What a call to meta, connected as `ep` describes (a `client`), gets.
+///
+/// An attempt that hears nothing in [`ATTEMPT`] is made again on a new
+/// connection, until [`WITHIN`] is out. Once in a merge-queue run meta
+/// refused a client with another CA's certificate within milliseconds (its
+/// log said so) and the gRPC client here never reported the connection
+/// closed: a call with no deadline, as this one is, then waits for ever. A
+/// node that holds peers holds every attempt, so that is still caught.
 ///
 /// # Panics
 /// When meta neither answers nor refuses within [`WITHIN`]: a node that
@@ -50,24 +61,29 @@ fn call(
         let ep = ep?
             .user_agent(iolake_common::version::user_agent())
             .map_err(|e| e.to_string())?;
-        let attempt = async {
-            let channel = iolake_proto::transport::connect(&ep)
-                .await
-                .map_err(|e| e.to_string())?;
-            MetadataServiceClient::new(channel)
-                .get_metrics(GetMetricsRequest::default())
-                .await
-                .map(drop)
-                .map_err(|e| e.to_string())
-        };
-        tokio::time::timeout(WITHIN, attempt)
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "{client}: meta neither answered nor refused it in {:?}",
-                    started.elapsed()
-                )
-            })
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let attempt = async {
+                let channel = iolake_proto::transport::connect(&ep)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                MetadataServiceClient::new(channel)
+                    .get_metrics(GetMetricsRequest::default())
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            };
+            let left = WITHIN.saturating_sub(started.elapsed());
+            if let Ok(answer) = tokio::time::timeout(ATTEMPT.min(left), attempt).await {
+                return answer;
+            }
+            assert!(
+                started.elapsed() < WITHIN,
+                "{client}: meta neither answered nor refused it in {:?} ({attempts} attempts)",
+                started.elapsed()
+            );
+        }
     })
 }
 

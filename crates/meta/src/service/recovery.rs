@@ -95,6 +95,87 @@ type PgId = (String, u32);
 /// A member's entries of a PG, by (bucket, key).
 type Listing = HashMap<(String, String), PgEntry>;
 
+/// How long recovery waits before freeing what its writes displaced: the
+/// gateway's `RESTAMP_SETTLE`. A PUT that a racing one superseded on some
+/// copies is stamped again and written over it everywhere, for up to about
+/// a minute after a copy first took it; twice that. The object recovery
+/// displaced from a copy can be that PUT's: current again, and
+/// acknowledged, once it is resent.
+const RESTAMP_SETTLE: Duration = Duration::from_secs(120);
+
+/// How long until a displaced object is looked at again when its PG could
+/// not say whether a copy holds it (a member filling or not answering),
+/// and how many times: about an hour. After that it is left allocated: a
+/// leak, not a loss.
+const SETTLE_AGAIN: Duration = Duration::from_secs(30);
+const SETTLE_TRIES: u32 = 120;
+
+/// Displaced objects looked at in one tick, and at once.
+const SETTLE_PER_TICK: usize = 256;
+const SETTLE_AT_ONCE: usize = 16;
+
+/// An object recovery's writes displaced from stale copies of a key, to be
+/// freed once [`RESTAMP_SETTLE`] has passed if no copy holds it then.
+struct Displaced {
+    due: tokio::time::Instant,
+    tries: u32,
+    pg: PgId,
+    bucket: String,
+    key: String,
+    version_id: String,
+    object: ObjectMeta,
+}
+
+/// What recovery displaced and has not yet freed (on this leader; lost
+/// with it, which leaks the shards and loses nothing).
+static DISPLACED: LazyLock<parking_lot::Mutex<Vec<Displaced>>> = LazyLock::new(Default::default);
+
+/// Take from `queue` what is due at `now`, `at_most` of it.
+fn take_due(
+    queue: &mut Vec<Displaced>,
+    now: tokio::time::Instant,
+    at_most: usize,
+) -> Vec<Displaced> {
+    let (mut due, later): (Vec<_>, Vec<_>) = std::mem::take(queue)
+        .into_iter()
+        .partition(|d| d.due <= now);
+    *queue = later;
+    if due.len() > at_most {
+        queue.extend(due.drain(at_most..));
+    }
+    due
+}
+
+/// What to do with a displaced object once its wait is over, from what the
+/// PG's members say of its key.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    /// No copy holds it: its shards go.
+    Free,
+    /// A copy holds it (a racing write, stamped again, made it current):
+    /// it stays.
+    Held,
+    /// Not known yet: a member didn't answer, or is still being filled
+    /// (it may lack what the member it replaced holds).
+    Unknown,
+}
+
+/// `answers`: each acting member's copy of the key (its object id, or
+/// None for no object), or None for a member that didn't answer.
+fn settled(object_id: &[u8], filling: bool, answers: &[Option<Option<Vec<u8>>>]) -> Settled {
+    if answers
+        .iter()
+        .flatten()
+        .any(|held| held.as_deref() == Some(object_id))
+    {
+        return Settled::Held;
+    }
+    if filling || answers.is_empty() || answers.iter().any(Option::is_none) {
+        return Settled::Unknown;
+    }
+    Settled::Free
+}
+
 /// Wakes the next look before the tick: a PG's recovery finished.
 static NEXT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -508,12 +589,26 @@ enum Outcome {
     Failed(String),
 }
 
+/// How many of a PG's `members` positions may be filling at once: as many
+/// as a metadata write can do without (N less its majority), and one at
+/// least. A member being filled starts with nothing of the PG's objects, so
+/// with more than that an update of an existing object (which needs it on a
+/// majority) is refused until the fill catches up, and with all of them no
+/// member holds anything: every object of the PG read as not found until
+/// it was copied, when a move changed every position in one step.
+fn filling_at_once(members: usize) -> usize {
+    (members - (members / 2 + 1).min(members)).max(1)
+}
+
 /// The positions of `pg` whose up member is usable and not the acting one:
-/// where the PG is to move (the balancer's choice, or a member back).
+/// where the PG is to move (the balancer's choice, or a member back). No
+/// more of them than may fill at once ([`filling_at_once`]), counting the
+/// positions already filling: the rest move once those are filled.
 fn remap_positions(meta: &MetaService, pg: &PlacementGroup) -> Vec<usize> {
     if pg.up.len() != pg.acting.len() {
         return Vec::new();
     }
+    let room = filling_at_once(pg.acting.len()).saturating_sub(pg.filling.len());
     let mut chosen: HashSet<&[u8]> = HashSet::new();
     (0..pg.up.len())
         .filter(|&p| pg.up[p] != pg.acting[p])
@@ -525,6 +620,7 @@ fn remap_positions(meta: &MetaService, pg: &PlacementGroup) -> Vec<usize> {
         // put two of the PG's shards on one OSD.
         .filter(|&p| !pg.acting.contains(&pg.up[p]))
         .filter(|&p| chosen.insert(pg.up[p].as_slice()))
+        .take(room)
         .collect()
 }
 
@@ -580,6 +676,7 @@ pub fn spawn(meta: Arc<MetaService>) {
             }
             if meta.is_raft_leader() {
                 meta.recovery_round().await;
+                meta.free_settled().await;
             } else {
                 BACKOFF.lock().clear();
             }
@@ -1427,7 +1524,7 @@ impl MetaService {
                 }
             }
             if outcome == Outcome::Done {
-                self.free_displaced(&w.bucket, &[], displaced).await;
+                self.free_displaced(pg, w, &[], displaced);
             }
             return outcome;
         }
@@ -1699,97 +1796,184 @@ impl MetaService {
                 w.name()
             );
             object.stripes = wrote;
-            self.free_displaced(&w.bucket, &[], vec![object]).await;
+            self.free_displaced(pg, w, &[], vec![object]);
             return Outcome::Changed;
         }
         if outcome == Outcome::Done {
-            self.free_displaced(&w.bucket, &object.object_id, displaced)
-                .await;
+            self.free_displaced(pg, w, &object.object_id, displaced);
         }
         outcome
     }
 
-    /// Free the shards of objects recovery's writes displaced from stale
-    /// copies (an overwrite or a delete they missed), as the gateway's heal
-    /// would have: every acting member now holds the newest, so those were
-    /// the last copies naming them. Through meta's shared-stripe registry,
-    /// so a stripe another object (a copy, a pack) still uses stays. Not in
-    /// a bucket that has had versioning (an object replaced on one copy
-    /// may be a version kept on the others), and not `current` itself (a
-    /// location update displaces the same object).
-    async fn free_displaced(&self, bucket: &str, current: &[u8], displaced: Vec<ObjectMeta>) {
-        use iolake_proto::metadata::{ReleaseStripesRequest, VersioningState};
-        let unversioned = self
-            .buckets
-            .read()
-            .get(bucket)
-            .is_some_and(|b| b.versioning == VersioningState::VersioningDisabled as i32);
-        if !unversioned {
+    /// Queue the objects recovery's writes displaced from stale copies of
+    /// `w`'s key (an overwrite or a delete they missed) to be freed, as the
+    /// gateway's heal would have: every acting member now holds the newest,
+    /// so those were the last copies naming them. Not at once: the
+    /// displaced object can be a PUT's that a racing one superseded on the
+    /// other copies and that is stamped again and written everywhere, the
+    /// same object, acknowledged; freed before that, it was current with no
+    /// shards. So after [`RESTAMP_SETTLE`], and only if no copy holds it
+    /// then ([`Self::free_settled`]). Not in a bucket that has had
+    /// versioning (an object replaced on one copy may be a version kept on
+    /// the others), and not `current` itself (a location update displaces
+    /// the same object).
+    fn free_displaced(
+        &self,
+        pg: &PlacementGroup,
+        w: &Work,
+        current: &[u8],
+        displaced: Vec<ObjectMeta>,
+    ) {
+        if !self.never_versioned(&w.bucket) {
             return;
         }
-        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let due = tokio::time::Instant::now() + RESTAMP_SETTLE;
+        let mut queue = DISPLACED.lock();
         for object in displaced {
             if object.object_id.is_empty()
                 || object.object_id == current
-                || !seen.insert(object.object_id.clone())
+                || object.stripes.iter().all(|s| {
+                    s.pack_id.is_empty() && s.object_id.is_empty() // inline: nothing on disk
+                })
+                || queue.iter().any(|d| d.object.object_id == object.object_id)
             {
                 continue;
             }
-            let stripe_ids: Vec<Vec<u8>> = object
-                .stripes
-                .iter()
-                .filter_map(|s| {
-                    if !s.pack_id.is_empty() {
-                        Some(s.pack_id.clone())
-                    } else if !s.object_id.is_empty() {
-                        Some(s.object_id.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if stripe_ids.is_empty() {
-                continue; // inline: nothing on disk
-            }
-            let released = MetadataService::release_stripes(
-                self,
-                tonic::Request::new(ReleaseStripesRequest {
-                    stripe_ids,
-                    referrer: object.object_id.clone(),
-                }),
-            )
+            queue.push(Displaced {
+                due,
+                tries: 0,
+                pg: (pg.pool.clone(), pg.pg_id),
+                bucket: w.bucket.clone(),
+                key: w.key.clone(),
+                version_id: w.version_id.clone(),
+                object,
+            });
+        }
+    }
+
+    /// Whether `bucket` exists and has never had versioning.
+    fn never_versioned(&self, bucket: &str) -> bool {
+        use iolake_proto::metadata::VersioningState;
+        self.buckets
+            .read()
+            .get(bucket)
+            .is_some_and(|b| b.versioning == VersioningState::VersioningDisabled as i32)
+    }
+
+    /// Free the displaced objects whose wait is over and that no copy of
+    /// their key holds; look again later at those whose PG can't say yet.
+    async fn free_settled(&self) {
+        use futures::StreamExt;
+        let due = take_due(
+            &mut DISPLACED.lock(),
+            tokio::time::Instant::now(),
+            SETTLE_PER_TICK,
+        );
+        let jobs: Vec<futures::future::BoxFuture<'_, ()>> = due
+            .into_iter()
+            .map(|d| -> futures::future::BoxFuture<'_, ()> { Box::pin(self.settle(d)) })
+            .collect();
+        futures::stream::iter(jobs)
+            .buffer_unordered(SETTLE_AT_ONCE)
+            .collect::<()>()
             .await;
-            let released = match released {
-                Ok(r) => r.into_inner(),
-                Err(e) => {
-                    debug!(
-                        "recovery: releasing {}: {e}",
-                        hex::encode(&object.object_id)
-                    );
-                    continue;
-                }
+    }
+
+    /// One displaced object, its wait over: freed, kept, or queued again.
+    async fn settle(&self, mut d: Displaced) {
+        let pg = self.placement_group(&d.pg.0, d.pg.1);
+        let mut answers: Vec<Option<Option<Vec<u8>>>> = Vec::new();
+        for id in pg.iter().flat_map(|pg| &pg.acting) {
+            let answer = match self.node_addr(id) {
+                Some(address) => key_state(&address, &d.bucket, &d.key, &d.version_id)
+                    .await
+                    .ok()
+                    .map(|(object, _)| object.map(|o| o.object_id)),
+                None => None,
             };
-            let free: HashSet<Vec<u8>> = released.freeable.into_iter().collect();
-            let stripes = object
-                .stripes
-                .iter()
-                .filter(|s| s.pack_id.is_empty() && free.contains(&s.object_id))
-                .chain(&released.freed_packs);
-            for stripe in stripes {
-                for loc in &stripe.shards {
-                    let Some(address) = self.node_addr(&loc.node_id) else {
-                        continue;
-                    };
-                    let shard = ShardId {
-                        object_id: stripe.object_id.clone(),
-                        stripe_id: stripe.stripe_id,
-                        position: loc.position,
-                    };
-                    if let Err(e) = delete_shard(&address, shard).await {
-                        debug!("recovery: freeing a displaced shard on {address}: {e}");
-                    }
+            answers.push(answer);
+        }
+        let filling = pg.as_ref().is_some_and(|pg| !pg.filling.is_empty());
+        let name = format!("{}/{}", d.bucket, d.key);
+        match settled(&d.object.object_id, filling, &answers) {
+            Settled::Held => debug!(
+                "recovery: {name}: the object displaced from a stale copy is current again; kept"
+            ),
+            Settled::Unknown if d.tries + 1 >= SETTLE_TRIES => warn!(
+                "recovery: {name}: could not learn whether displaced object {} is still held; \
+                 its shards are left allocated",
+                hex::encode(&d.object.object_id)
+            ),
+            Settled::Unknown => {
+                d.tries += 1;
+                d.due = tokio::time::Instant::now() + SETTLE_AGAIN;
+                DISPLACED.lock().push(d);
+            }
+            Settled::Free if self.never_versioned(&d.bucket) => {
+                self.free_object(d.object).await;
+            }
+            Settled::Free => {}
+        }
+    }
+
+    /// Free `object`'s shards, through meta's shared-stripe registry, so a
+    /// stripe another object (a copy, a pack) still uses stays.
+    async fn free_object(&self, object: ObjectMeta) {
+        use iolake_proto::metadata::ReleaseStripesRequest;
+        let stripe_ids: Vec<Vec<u8>> = object
+            .stripes
+            .iter()
+            .filter_map(|s| {
+                if !s.pack_id.is_empty() {
+                    Some(s.pack_id.clone())
+                } else if !s.object_id.is_empty() {
+                    Some(s.object_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if stripe_ids.is_empty() {
+            return; // inline: nothing on disk
+        }
+        let released = MetadataService::release_stripes(
+            self,
+            tonic::Request::new(ReleaseStripesRequest {
+                stripe_ids,
+                referrer: object.object_id.clone(),
+            }),
+        )
+        .await;
+        let released = match released {
+            Ok(r) => r.into_inner(),
+            Err(e) => {
+                debug!(
+                    "recovery: releasing {}: {e}",
+                    hex::encode(&object.object_id)
+                );
+                return;
+            }
+        };
+        let free: HashSet<Vec<u8>> = released.freeable.into_iter().collect();
+        let stripes = object
+            .stripes
+            .iter()
+            .filter(|s| s.pack_id.is_empty() && free.contains(&s.object_id))
+            .chain(&released.freed_packs);
+        for stripe in stripes {
+            for loc in &stripe.shards {
+                let Some(address) = self.node_addr(&loc.node_id) else {
+                    continue;
+                };
+                let shard = ShardId {
+                    object_id: stripe.object_id.clone(),
+                    stripe_id: stripe.stripe_id,
+                    position: loc.position,
+                };
+                if let Err(e) = delete_shard(&address, shard).await {
+                    debug!("recovery: freeing a displaced shard on {address}: {e}");
                 }
             }
         }
@@ -2717,6 +2901,134 @@ mod tests {
             ..pg
         };
         assert!(remap_positions(&svc, &pg).is_empty());
+    }
+
+    /// A move of every position goes two at a time for six members (what a
+    /// metadata write can do without), the next only once those are
+    /// filled: moved at once, no member held any of the group's objects.
+    #[tokio::test]
+    async fn a_group_moves_no_more_positions_at_once_than_a_write_can_miss() {
+        use iolake_proto::metadata::metadata_service_server::MetadataService;
+        use iolake_proto::metadata::{PgFill, RegisterOsdRequest};
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7].map(filling_at_once),
+            [1, 1, 1, 1, 2, 2, 3]
+        );
+        let svc = MetaService::new();
+        for n in 1..=12u8 {
+            MetadataService::register_osd(
+                &svc,
+                Request::new(RegisterOsdRequest {
+                    node_id: vec![n; 16],
+                    address: format!("http://10.0.0.{n}:9200"),
+                    disk_ids: vec![vec![n; 16]],
+                    disk_capacity_bytes: vec![1 << 30],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let members = |m: &[u8]| m.iter().map(|&n| vec![n; 16]).collect::<Vec<_>>();
+        let pg = PlacementGroup {
+            pool: "p".into(),
+            pg_id: 1,
+            acting: members(&[1, 2, 3, 4, 5, 6]),
+            up: members(&[7, 8, 9, 10, 11, 12]),
+            epoch: 3,
+            ..Default::default()
+        };
+        assert_eq!(remap_positions(&svc, &pg), vec![0, 1]);
+        // Those two moved and filling: the rest wait.
+        let fill = |position, from: u8| PgFill {
+            position,
+            from: vec![from; 16],
+            epoch: 4,
+        };
+        let moving = PlacementGroup {
+            acting: members(&[7, 8, 3, 4, 5, 6]),
+            filling: vec![fill(0, 1), fill(1, 2)],
+            epoch: 4,
+            ..pg.clone()
+        };
+        assert!(remap_positions(&svc, &moving).is_empty());
+        // One filled: one more may go.
+        let moving = PlacementGroup {
+            filling: vec![fill(1, 2)],
+            ..moving
+        };
+        assert_eq!(remap_positions(&svc, &moving), vec![2]);
+        // Three copies: one at a time.
+        let three = PlacementGroup {
+            acting: members(&[1, 2, 3]),
+            up: members(&[7, 8, 9]),
+            ..pg
+        };
+        assert_eq!(remap_positions(&svc, &three), vec![0]);
+    }
+
+    /// What recovery displaced from a stale copy is freed only after the
+    /// wait, and only when every member says it holds another object or
+    /// none. A PUT a racing one superseded is stamped again and written
+    /// everywhere: its object, displaced from the one copy that took it
+    /// first, is then current, and freeing it left an acknowledged object
+    /// with no shards.
+    #[tokio::test(start_paused = true)]
+    async fn what_recovery_displaced_is_freed_only_once_no_copy_holds_it() {
+        let x = vec![7u8; 16];
+        let other = vec![8u8; 16];
+        let held = |id: &Vec<u8>| Some(Some(id.clone()));
+        // Stamped again and current on every copy: kept.
+        assert_eq!(
+            settled(&x, false, &[held(&x), held(&x), held(&x)]),
+            Settled::Held
+        );
+        // On one copy only, the others not answering: kept.
+        assert_eq!(settled(&x, false, &[None, held(&x), None]), Settled::Held);
+        // Every member answers, with another object or none: freed.
+        assert_eq!(
+            settled(&x, false, &[held(&other), Some(None), held(&other)]),
+            Settled::Free
+        );
+        // A member silent, or one still being filled (it may lack what the
+        // member it replaced holds), or no members known: not yet.
+        assert_eq!(
+            settled(&x, false, &[held(&other), None, held(&other)]),
+            Settled::Unknown
+        );
+        assert_eq!(
+            settled(&x, true, &[held(&other), Some(None), held(&other)]),
+            Settled::Unknown
+        );
+        assert_eq!(settled(&x, false, &[]), Settled::Unknown);
+
+        // Nothing is due before the settle time has passed.
+        let entry = |id: &Vec<u8>, due| Displaced {
+            due,
+            tries: 0,
+            pg: ("p".into(), 1),
+            bucket: "b".into(),
+            key: "k".into(),
+            version_id: String::new(),
+            object: ObjectMeta {
+                object_id: id.clone(),
+                ..Default::default()
+            },
+        };
+        let now = tokio::time::Instant::now();
+        let mut queue = vec![entry(&x, now + RESTAMP_SETTLE)];
+        let early = now + RESTAMP_SETTLE - Duration::from_secs(1);
+        assert!(take_due(&mut queue, early, 8).is_empty());
+        assert_eq!(queue.len(), 1);
+        queue.push(entry(&other, now + RESTAMP_SETTLE * 2));
+        let due = take_due(&mut queue, now + RESTAMP_SETTLE, 8);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].object.object_id, x);
+        assert_eq!(queue.len(), 1);
+        // No more in one look than asked for: the rest stay queued.
+        queue.push(entry(&x, now));
+        assert_eq!(take_due(&mut queue, now + RESTAMP_SETTLE * 3, 1).len(), 1);
+        assert_eq!(queue.len(), 1);
     }
 
     #[test]

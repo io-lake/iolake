@@ -338,15 +338,20 @@ fn a_refused_delete_that_reached_some_copies_is_healed() {
         );
         std::thread::sleep(Duration::from_millis(500));
     }
-    // Its space is freed by the heal. Waited for before any OSD stops: a
-    // shard free that meets a stopping OSD is not retried (#83), so
-    // stopping one while recovery frees would leak a shard here.
+    // Its space is freed by the heal, once a write racing the delete could
+    // no longer be stamped again and sent (2 min: the object recovery took
+    // off the stale copies would be that write's). Waited for before any
+    // OSD stops: a shard free that meets a stopping OSD is not retried
+    // (#83), so stopping one while recovery frees would leak a shard here.
     let c = &ha.clients[0];
-    assert_eq!(
-        c.await_total_used_bytes(empty),
-        empty,
-        "its space was never freed"
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(200);
+    let used = loop {
+        let used = c.await_total_used_bytes(empty);
+        if used == empty || std::time::Instant::now() > deadline {
+            break used;
+        }
+    };
+    assert_eq!(used, empty, "its space was never freed");
     // The copies that took the delete down: the rest agree with them now.
     for i in 0..3 {
         ha.stop_osd(i);

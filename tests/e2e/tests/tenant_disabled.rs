@@ -316,3 +316,44 @@ fn a_disabled_tenants_identities_are_refused_until_it_is_enabled() {
     }
     assert_eq!(paths.shares(), 1);
 }
+
+/// A console session opened with an access key ends when the key does.
+///
+/// A session is a signed token good for a day, and nothing looked behind it:
+/// deleting the key it was opened with, or the user, left the session
+/// working until it expired.
+#[test]
+fn a_console_session_ends_with_the_key_it_was_opened_with() {
+    let c = Cluster::start();
+    let admin = tenant_with_admin(&c, "acme");
+    let console = key_login(&c, &admin.ak, &admin.sk);
+    let cookie = format!("iolake-session={console}");
+    let status = |path: &str| {
+        c.fetch_with_headers(
+            "GET",
+            &format!("{}{path}", c.endpoint),
+            &[("Cookie", &cookie)],
+        )
+        .status
+    };
+    assert_eq!(status("/_console/api/session"), 200);
+    assert_eq!(status("/_admin/buckets"), 200);
+
+    c.request("DELETE", &format!("/_admin/access-keys/{}", admin.ak), b"")
+        .expect_ok();
+
+    // Within the bound a request signed with the key is refused in (the
+    // gateway's credential cache).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let (session, buckets) = (status("/_console/api/session"), status("/_admin/buckets"));
+        if session == 401 && buckets == 401 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session outlived its key: session {session}, buckets {buckets}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}

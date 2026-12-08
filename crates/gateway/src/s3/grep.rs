@@ -168,9 +168,29 @@ pub(crate) async fn grep_prefix_internal(
                 truncated = true;
                 break;
             }
-            // Fetch the object by re-entering the authenticated GET
-            // path. Keeps SigV4 + bucket-policy + SSE-C consistent
-            // with single-object grep.
+            // Each key is authorized as the GET it is. The request was
+            // admitted as a read of the bucket's objects at large; a Deny on
+            // some of them (`secret/*`), a grant of only some, or a key's
+            // scope, is decided per key, as it is for a batch delete.
+            if let Some(Extension(auth_result)) = &auth
+                && crate::authz::authorize(
+                    &state,
+                    auth_result,
+                    &crate::authz::AuthzRequest {
+                        method: &Method::GET,
+                        action: "s3:GetObject",
+                        bucket: &bucket_for_task,
+                        key: Some(&key),
+                        scope_key: &key,
+                        headers: None,
+                    },
+                )
+                .await
+                .is_some()
+            {
+                // Said nothing of: its name is not the caller's to learn.
+                continue;
+            }
             let get_headers = HeaderMap::new();
             let resp = get_object(
                 State(Arc::clone(&state)),

@@ -91,7 +91,7 @@ pub(super) fn check_identity_policy(doc: &str, max: usize) -> IamResult<()> {
             return Err(malformed("Statement IDs (SID) in a policy must be unique."));
         }
     }
-    iolake_auth::BucketPolicy::from_json(doc).map_err(|e| malformed(e.to_string()))?;
+    iolake_auth::BucketPolicy::from_json_to_store(doc).map_err(|e| malformed(e.to_string()))?;
     Ok(())
 }
 

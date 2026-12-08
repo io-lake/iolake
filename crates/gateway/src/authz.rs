@@ -213,10 +213,9 @@ fn classify_bucket(method: &Method, bucket: String, query: &str) -> Authz {
             if has(query, "delete") {
                 return Authz::DeferToHandler;
             }
-            // Prefix grep reads every object under a prefix. Evaluated at
-            // bucket scope; per-key evaluation belongs with the
-            // deny-by-default work, where a prefix-limited grant would
-            // otherwise reject the whole scan.
+            // Prefix grep reads every object under a prefix. Admitted here
+            // as a read of the bucket's objects at large; the handler then
+            // authorizes each key it would read (`grep_prefix_internal`).
             if has(query, "grep") {
                 return Authz::Check {
                     action: "s3:GetObject",
@@ -246,34 +245,66 @@ fn classify_object(method: &Method, bucket: String, key: String, query: &str) ->
             } else if has(query, "legal-hold") {
                 "s3:PutObjectLegalHold"
             } else if has(query, "tagging") {
-                "s3:PutObjectTagging"
+                if has(query, "versionId") {
+                    "s3:PutObjectVersionTagging"
+                } else {
+                    "s3:PutObjectTagging"
+                }
             } else if has(query, "acl") {
                 "s3:PutObjectAcl"
             } else {
                 "s3:PutObject"
             }
         }
+        // Naming a version (`?versionId`) is its own permission, as in S3: a
+        // grant of `s3:GetObject` reads what the key holds now, not what it
+        // held before, and `s3:DeleteObject` adds a delete marker where
+        // `s3:DeleteObjectVersion` destroys a version for good.
         Method::GET => {
+            let version = has(query, "versionId");
             if has(query, "retention") {
                 "s3:GetObjectRetention"
             } else if has(query, "legal-hold") {
                 "s3:GetObjectLegalHold"
             } else if has(query, "tagging") {
-                "s3:GetObjectTagging"
+                if version {
+                    "s3:GetObjectVersionTagging"
+                } else {
+                    "s3:GetObjectTagging"
+                }
             } else if has(query, "acl") {
-                "s3:GetObjectAcl"
+                if version {
+                    "s3:GetObjectVersionAcl"
+                } else {
+                    "s3:GetObjectAcl"
+                }
             } else if has(query, "uploadId") {
                 "s3:ListMultipartUploadParts"
+            } else if version {
+                "s3:GetObjectVersion"
             } else {
                 "s3:GetObject"
             }
         }
-        Method::HEAD => "s3:GetObject",
+        Method::HEAD => {
+            if has(query, "versionId") {
+                "s3:GetObjectVersion"
+            } else {
+                "s3:GetObject"
+            }
+        }
         Method::DELETE => {
+            let version = has(query, "versionId");
             if has(query, "uploadId") {
                 "s3:AbortMultipartUpload"
             } else if has(query, "tagging") {
-                "s3:DeleteObjectTagging"
+                if version {
+                    "s3:DeleteObjectVersionTagging"
+                } else {
+                    "s3:DeleteObjectTagging"
+                }
+            } else if version {
+                "s3:DeleteObjectVersion"
             } else {
                 "s3:DeleteObject"
             }
@@ -969,6 +1000,43 @@ pub async fn authorize(
     )))
 }
 
+/// The header by which a request asks to override a GOVERNANCE lock.
+pub(crate) const BYPASS_GOVERNANCE: &str = "x-amz-bypass-governance-retention";
+
+/// Whether `headers` ask to override a GOVERNANCE lock.
+pub(crate) fn asks_to_bypass_governance(headers: &HeaderMap) -> bool {
+    headers
+        .get(BYPASS_GOVERNANCE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// Whether `auth` may override a GOVERNANCE lock on `key`: it holds
+/// `s3:BypassGovernanceRetention` there. The right to delete is not the right
+/// to delete what is locked; a caller without it has the header taken off its
+/// request, so the lock answers as if it had not been sent.
+pub(crate) async fn may_bypass_governance(
+    state: &AppState,
+    auth: &AuthResult,
+    bucket: &str,
+    key: &str,
+) -> bool {
+    authorize(
+        state,
+        auth,
+        &AuthzRequest {
+            method: &Method::DELETE,
+            action: "s3:BypassGovernanceRetention",
+            bucket,
+            key: Some(key),
+            scope_key: key,
+            headers: None,
+        },
+    )
+    .await
+    .is_none()
+}
+
 /// What a caller's own policies say of `context`: those of the caller
 /// itself (a user, or a role's session) and of every group it is in. An
 /// explicit Deny anywhere wins, then any Allow; else nothing granted it.
@@ -1265,6 +1333,15 @@ pub async fn authz_layer(
         return deny;
     }
 
+    // Overriding a GOVERNANCE lock is a permission of its own. Without it
+    // the header is dropped, and the lock answers as it does to anyone.
+    if let Some(key) = &key
+        && asks_to_bypass_governance(request.headers())
+        && !may_bypass_governance(&state, &auth, &bucket, key).await
+    {
+        request.headers_mut().remove(BYPASS_GOVERNANCE);
+    }
+
     next.run(request).await
 }
 
@@ -1390,6 +1467,45 @@ mod tests {
     }
 
     #[test]
+    fn naming_a_version_is_its_own_permission() {
+        for (method, query, action) in [
+            (Method::GET, "versionId=v1", "s3:GetObjectVersion"),
+            (Method::HEAD, "versionId=v1", "s3:GetObjectVersion"),
+            (Method::DELETE, "versionId=v1", "s3:DeleteObjectVersion"),
+            (
+                Method::GET,
+                "tagging&versionId=v1",
+                "s3:GetObjectVersionTagging",
+            ),
+            (
+                Method::PUT,
+                "tagging&versionId=v1",
+                "s3:PutObjectVersionTagging",
+            ),
+            (
+                Method::DELETE,
+                "versionId=v1&tagging",
+                "s3:DeleteObjectVersionTagging",
+            ),
+            (Method::GET, "acl&versionId=v1", "s3:GetObjectVersionAcl"),
+            (Method::GET, "", "s3:GetObject"),
+            (Method::DELETE, "", "s3:DeleteObject"),
+            // A response override is not a version.
+            (
+                Method::GET,
+                "response-content-type=versionId",
+                "s3:GetObject",
+            ),
+        ] {
+            assert_eq!(
+                check_of(method.clone(), "/b/k", query).0,
+                action,
+                "{method} ?{query}"
+            );
+        }
+    }
+
+    #[test]
     fn tagging_is_its_own_permission() {
         for (method, action) in [
             (Method::GET, "s3:GetObjectTagging"),
@@ -1444,6 +1560,30 @@ mod tests {
 
     /// A sub-resource is the one the handler will see: its extractor decodes
     /// the name, so `?%70olicy` is `?policy`, not a bucket creation.
+    /// Every sub-resource the classifier tells apart is one the gateway
+    /// counts when it refuses a request naming two (`s3::SUB_RESOURCES`): a
+    /// name missing there could be paired with another and the two readers
+    /// would again choose differently.
+    #[test]
+    fn every_sub_resource_classified_is_one_the_gateway_counts() {
+        let source = include_str!("authz.rs");
+        let classifier = &source[..source.find("/// TTL cache backing").unwrap()];
+        let mut seen = 0;
+        for call in classifier.split("has(query, \"").skip(1) {
+            let name = &call[..call.find('"').unwrap()];
+            // Which version, not which operation.
+            if name == "versionId" {
+                continue;
+            }
+            assert!(
+                crate::s3::SUB_RESOURCES.contains(&name),
+                "{name} is classified but not in s3::SUB_RESOURCES"
+            );
+            seen += 1;
+        }
+        assert!(seen > 40, "the classifier's calls were not found: {seen}");
+    }
+
     #[test]
     fn an_escaped_sub_resource_name_is_the_sub_resource() {
         assert!(has("%70olicy", "policy"));

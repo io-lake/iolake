@@ -621,7 +621,7 @@ pub(crate) async fn put_bucket_policy_internal(
     // as nothing at authorization time, and the bucket then behaves as though
     // no policy were set — a grant that silently does nothing, visible only as
     // a log line. Reject it here instead.
-    let parsed = match BucketPolicy::from_json(&policy_json) {
+    let parsed = match BucketPolicy::from_json_to_store(&policy_json) {
         Ok(p) => p,
         Err(e) => {
             return S3Error::xml_response(

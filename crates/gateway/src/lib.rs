@@ -242,6 +242,15 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub no_auth: bool,
 
+    /// Let a browser run an object as a page of this endpoint's origin
+    /// (scripts, forms, same-origin requests). Off by default: every S3
+    /// answer carries `Content-Security-Policy: sandbox`, so an HTML or SVG
+    /// object opened in a browser is shown but cannot act as the signed-in
+    /// console user. Turn on only for an endpoint that serves a website from
+    /// a bucket and has no console or admin API a browser is signed in to.
+    #[arg(long, default_value_t = false)]
+    pub allow_active_content: bool,
+
     /// Base URL of a Prometheus that scrapes this cluster, e.g.
     /// `http://prometheus:9090`. The console proxies range queries through the
     /// gateway to it.
@@ -1708,6 +1717,11 @@ pub async fn run(
         .layer(middleware::from_fn_with_state(
             Arc::clone(&post_object_state),
             post_object::post_object_layer,
+        ))
+        // What a browser may do with an answer shown as a page.
+        .layer(middleware::from_fn_with_state(
+            args.allow_active_content,
+            s3::passive_content_layer,
         ))
         // Ahead of everything that reads the query: a parameter name written
         // with an escape is refused, so no layer and the handler can disagree

@@ -75,6 +75,11 @@ pub(crate) async fn admin_in(
     // as for "system", and taking it as system scope refused every tenant
     // admin that sent one. For the system admin both mean system scope.
     let requested = requested.filter(|t| !t.is_empty());
+    // A key confined to a bucket or prefix does no admin work, whoever's it
+    // is: the system admin's scoped key passed here as the system admin.
+    if let Some(deny) = crate::admin::deny_scoped_credential(auth) {
+        return Err(deny);
+    }
     let caller = extract_caller(auth, headers);
     if !caller.authenticated {
         return Err(error(StatusCode::UNAUTHORIZED, "authentication required"));
@@ -120,7 +125,7 @@ fn policy_document(v: &Value, what: &str) -> Result<String, Response> {
     let parsed = if what == "trust policy" {
         iolake_auth::BucketPolicy::from_trust_json(&text)
     } else {
-        iolake_auth::BucketPolicy::from_json(&text)
+        iolake_auth::BucketPolicy::from_json_to_store(&text)
     };
     parsed
         .map(|_| text)

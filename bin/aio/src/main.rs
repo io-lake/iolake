@@ -126,6 +126,11 @@ struct Args {
     #[arg(long, default_value = "")]
     trusted_proxies: String,
 
+    /// Let a browser run an object as a page of the S3 endpoint's origin
+    /// (see the gateway's `--allow-active-content`).
+    #[arg(long, default_value_t = false)]
+    allow_active_content: bool,
+
     /// Append every request's audit event (JSON lines) to this file, `-`
     /// for stdout.
     #[arg(long)]
@@ -1091,6 +1096,9 @@ async fn serve() -> Result<()> {
             "--trusted-proxies".to_string(),
             args.trusted_proxies.clone(),
         ]);
+    }
+    if args.allow_active_content {
+        gw_argv.push("--allow-active-content".to_string());
     }
     // No load balancer to leave: stop at once.
     gw_argv.extend(["--shutdown-delay-secs".to_string(), "0".to_string()]);

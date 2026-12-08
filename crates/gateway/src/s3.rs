@@ -402,6 +402,9 @@ fn escaped_query_name(query: &str) -> Option<&str> {
 /// escape (they are letters, digits, `-`, `_` and `.`, which `SigV4` forbids
 /// encoding), so such a request is refused before anything reads it, and
 /// every reader sees the names the handler does. Values are untouched.
+///
+/// A request naming two sub-resources is refused the same way, for the same
+/// reason: see [`two_sub_resources`].
 pub async fn plain_query_names_layer(
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -413,7 +416,91 @@ pub async fn plain_query_names_layer(
             StatusCode::BAD_REQUEST,
         );
     }
+    if let Some((first, second)) = request.uri().query().and_then(two_sub_resources) {
+        return S3Error::xml_response(
+            "InvalidRequest",
+            &format!("A request names one sub-resource; this one names {first} and {second}"),
+            StatusCode::BAD_REQUEST,
+        );
+    }
     next.run(request).await
+}
+
+/// Every query parameter that selects which operation a request is. A
+/// parameter that only qualifies one (`versionId`, `partNumber`, `prefix`,
+/// `select-type`, the `X-Amz-*` of a presigned URL) is not here.
+pub(crate) const SUB_RESOURCES: &[&str] = &[
+    "acl",
+    "attributes",
+    "cors",
+    "delete",
+    "encryption",
+    "grep",
+    "legal-hold",
+    "lifecycle",
+    "location",
+    "logging",
+    "object-lock",
+    "ownershipControls",
+    "policy",
+    "policyStatus",
+    "publicAccessBlock",
+    "replication",
+    "retention",
+    "select",
+    "tagging",
+    "uploadId",
+    "uploads",
+    "versioning",
+    "versions",
+];
+
+/// The first two different sub-resources a query names, if it names two.
+///
+/// Authorization and each handler pick the operation from the sub-resource,
+/// each with its own order of preference: `POST ?uploadId=X&select` was
+/// authorized as a read (`select`) and completed a multipart upload
+/// (`uploadId`). With at most one sub-resource in a request there is no order
+/// to disagree about. No S3 operation takes two.
+fn two_sub_resources(query: &str) -> Option<(&str, &str)> {
+    let mut named = query
+        .split('&')
+        .map(|pair| pair.split('=').next().unwrap_or_default())
+        .filter(|name| SUB_RESOURCES.contains(name));
+    let first = named.next()?;
+    named
+        .find(|name| *name != first)
+        .map(|second| (first, second))
+}
+
+/// Mark every S3 answer as content, not a page of this origin.
+///
+/// An object is served with the content type its writer gave it, from the
+/// origin (or, on separate ports, the site: cookies ignore ports) where the
+/// console's session cookie lives. An HTML or SVG object opened in a signed-in
+/// administrator's browser ran as that administrator: its script could call
+/// the admin API with the session. `Content-Security-Policy: sandbox` gives
+/// the document an origin of its own, with no scripts or form submissions,
+/// so the cookie does not go with anything it requests; `nosniff` keeps a
+/// browser from deciding an object is a script or a page when its type says
+/// otherwise. S3 clients ignore both. `--allow-active-content` leaves the
+/// sandbox off, for an endpoint that serves a website from a bucket.
+pub async fn passive_content_layer(
+    State(allow_active_content): State<bool>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(header::HeaderValue::from_static("nosniff"));
+    if !allow_active_content {
+        headers
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(header::HeaderValue::from_static("sandbox"));
+    }
+    response
 }
 
 /// Refuse a request naming an unimplemented sub-resource: `501
@@ -649,6 +736,45 @@ fn operation_label(operation: i32) -> String {
         "READ".to_string()
     } else {
         "READ_WRITE".to_string()
+    }
+}
+
+#[cfg(test)]
+mod sub_resource_tests {
+    use super::two_sub_resources;
+
+    #[test]
+    fn two_different_sub_resources_are_found_whatever_their_order() {
+        assert_eq!(
+            two_sub_resources("uploadId=x&select&select-type=2"),
+            Some(("uploadId", "select"))
+        );
+        assert_eq!(
+            two_sub_resources("select&select-type=2&uploadId=x"),
+            Some(("select", "uploadId"))
+        );
+        assert_eq!(
+            two_sub_resources("policy&tagging="),
+            Some(("policy", "tagging"))
+        );
+    }
+
+    #[test]
+    fn one_sub_resource_and_its_qualifiers_is_not_two() {
+        for q in [
+            "",
+            "list-type=2&prefix=a",
+            "versions&prefix=a&key-marker=b",
+            "uploadId=x&partNumber=3",
+            "tagging&versionId=v",
+            "select&select-type=2",
+            "tagging&tagging",
+            "X-Amz-Algorithm=a&X-Amz-Signature=b&versionId=v",
+            // A value that spells a sub-resource names nothing.
+            "prefix=policy&delimiter=tagging",
+        ] {
+            assert_eq!(two_sub_resources(q), None, "{q}");
+        }
     }
 }
 

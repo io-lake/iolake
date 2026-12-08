@@ -552,6 +552,11 @@ async fn check_kms_policy(
     action: &str,
     resource: &str,
 ) -> Option<Response> {
+    // A key confined to a bucket or prefix manages no KMS keys, whoever's
+    // it is.
+    if let Some(deny) = crate::admin::deny_scoped_credential(auth) {
+        return Some(deny);
+    }
     // 1 + 4. Admin short-circuit + no-auth check.
     let auth_result = match auth {
         Some(Extension(a)) => {

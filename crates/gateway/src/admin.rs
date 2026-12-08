@@ -529,7 +529,15 @@ pub fn extract_caller(
     auth: &Option<Extension<AuthResult>>,
     headers: &axum::http::HeaderMap,
 ) -> CallerIdentity {
-    // An anonymous request has an identity only to say it has none.
+    // An anonymous request has an identity only to say it has none, and so
+    // has a key confined to a bucket or prefix: each gate refuses one by name
+    // (`deny_scoped_credential`), and a gate that forgets to still finds no
+    // administrator here.
+    if let Some(Extension(a)) = auth
+        && a.scope.as_ref().is_some_and(|s| !s.scope.is_empty())
+    {
+        return CallerIdentity::default();
+    }
     if let Some(Extension(a)) = auth
         && a.auth_mode != iolake_auth::AuthMode::Anonymous
     {
@@ -566,7 +574,7 @@ pub fn extract_caller(
 /// Admin work needs an unscoped credential. This is deliberately a flat
 /// refusal rather than a narrowing: there is no meaningful way to apply
 /// "confined to s3://ws1/" to "create a tenant".
-fn deny_scoped_credential(auth: &Option<Extension<AuthResult>>) -> Option<Response> {
+pub(crate) fn deny_scoped_credential(auth: &Option<Extension<AuthResult>>) -> Option<Response> {
     let Some(Extension(a)) = auth else {
         return None;
     };

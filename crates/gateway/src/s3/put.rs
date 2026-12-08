@@ -1024,7 +1024,11 @@ async fn put_object_placed(
                 auth_result,
                 &crate::authz::AuthzRequest {
                     method: &Method::GET,
-                    action: "s3:GetObject",
+                    action: if copy_source_version.is_some() {
+                        "s3:GetObjectVersion"
+                    } else {
+                        "s3:GetObject"
+                    },
                     bucket: source_bucket,
                     key: Some(source_key),
                     scope_key: source_key,

@@ -807,7 +807,13 @@ pub(crate) async fn delete_one(
             auth_result,
             &crate::authz::AuthzRequest {
                 method: &Method::DELETE,
-                action: "s3:DeleteObject",
+                // Naming a version destroys it; without one a versioned
+                // bucket only gains a delete marker.
+                action: if obj.version_id.is_some() {
+                    "s3:DeleteObjectVersion"
+                } else {
+                    "s3:DeleteObject"
+                },
                 bucket,
                 key: Some(&obj.key),
                 scope_key: &obj.key,
@@ -829,6 +835,13 @@ pub(crate) async fn delete_one(
     // the same versioning, object-lock and listing handling, and frees
     // the shards.
     let mut object_headers = headers.clone();
+    // Overriding a GOVERNANCE lock is a permission of its own, per key.
+    if let Some(Extension(auth_result)) = auth
+        && crate::authz::asks_to_bypass_governance(headers)
+        && !crate::authz::may_bypass_governance(state, auth_result, bucket, &obj.key).await
+    {
+        object_headers.remove(crate::authz::BYPASS_GOVERNANCE);
+    }
     for (name, value) in [
         ("if-match", &obj.etag),
         ("x-amz-if-match-last-modified-time", &obj.last_modified_time),

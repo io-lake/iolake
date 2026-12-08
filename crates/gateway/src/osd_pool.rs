@@ -1917,6 +1917,97 @@ fn meta_read_quorum(copies: usize) -> usize {
     copies - meta_write_quorum(copies) + 1
 }
 
+/// Who an ObjectMeta read asked: the member at a position (an index into
+/// the read's targets), or the member that position is being filled from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    Member(usize),
+    Source(usize),
+}
+
+/// The members a read asks: every target, and for each one being filled
+/// the member it is filled from, unless that is a target itself (its
+/// answer then serves as both) or has no address (gone for good: the
+/// position has no whole copy until it is filled).
+fn with_fill_sources(targets: &[NodePlacement]) -> Vec<(Asked, NodePlacement)> {
+    let mut asked: Vec<(Asked, NodePlacement)> = targets
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (Asked::Member(i), t.clone()))
+        .collect();
+    for (i, t) in targets.iter().enumerate() {
+        if !t.filling
+            || t.fill_from_address.is_empty()
+            || targets.iter().any(|o| o.node_id == t.fill_from_node_id)
+        {
+            continue;
+        }
+        asked.push((
+            Asked::Source(i),
+            NodePlacement {
+                node_id: t.fill_from_node_id.clone(),
+                node_address: t.fill_from_address.clone(),
+                te_segment: String::new(),
+                filling: false,
+                fill_from_node_id: Vec::new(),
+                fill_from_address: String::new(),
+                ..t.clone()
+            },
+        ));
+    }
+    asked
+}
+
+/// Which positions of an ObjectMeta read have answered whole: the member,
+/// and for one being filled the member it is filled from as well.
+struct ReadVotes {
+    member: Vec<bool>,
+    /// Per position: its fill source has answered, or it has none to wait
+    /// for (not being filled).
+    source: Vec<bool>,
+    /// Per position being filled from another target: that target's index.
+    source_is: Vec<Option<usize>>,
+}
+
+impl ReadVotes {
+    fn new(targets: &[NodePlacement]) -> Self {
+        Self {
+            member: vec![false; targets.len()],
+            source: targets.iter().map(|t| !t.filling).collect(),
+            source_is: targets
+                .iter()
+                .map(|t| {
+                    t.filling
+                        .then(|| {
+                            targets
+                                .iter()
+                                .position(|o| o.node_id == t.fill_from_node_id)
+                        })
+                        .flatten()
+                })
+                .collect(),
+        }
+    }
+
+    /// Record an answer; returns how many positions have answered whole.
+    fn heard(&mut self, from: Asked) -> usize {
+        match from {
+            Asked::Member(i) => {
+                self.member[i] = true;
+                for (source, is) in self.source.iter_mut().zip(&self.source_is) {
+                    *source |= *is == Some(i);
+                }
+            }
+            Asked::Source(i) => self.source[i] = true,
+        }
+        self.member
+            .iter()
+            .zip(&self.source)
+            .filter(|(m, s)| **m && **s)
+            .count()
+    }
+}
+
 /// Read ObjectMeta from the shard-carrying OSDs: every copy at once, and the
 /// newest (highest stamp) that has it. Returns `Ok(None)` only when every
 /// reachable copy reports not-found — a mixed outcome (some down, some report
@@ -1998,7 +2089,13 @@ async fn read_object_meta(
     // (core/object-metadata-quorum.md). A copy that lacks it may just not
     // have it yet (a new OSD during a drain), so "not found" is the answer
     // only when no copy has it.
-    let asks = targets.iter().map(|placement| async move {
+    //
+    // A member still being filled (`NodePlacement.filling`) took its
+    // position with nothing of what was written before: the member it is
+    // filled from holds that, and is asked too. The two together are the
+    // position's copy.
+    let asked = with_fill_sources(&targets);
+    let asks = asked.iter().map(|(at, placement)| async move {
         let req = GetObjectMetaRequest {
             bucket: bucket.to_string(),
             key: key.to_string(),
@@ -2011,21 +2108,21 @@ async fn read_object_meta(
         };
         let mut again = true;
         loop {
-            let client = pool
-                .get_client_for_placement(placement)
-                .await
-                .map_err(|e| {
+            let client = match pool.get_client_for_placement(placement).await {
+                Ok(client) => client,
+                Err(e) => {
                     warn!(
                         "get_object_meta: connect failed to {}: {}",
                         placement.node_address, e
                     );
-                    e
-                })?;
+                    return (*at, Err(e));
+                }
+            };
             // With other reads of this OSD, in one call (B21). Either way a
             // copy that answers after the quorum did is let finish, not
             // cancelled (`meta_reads`, [`closed_by_us`]).
             let reads = pool.meta_reads.to(&placement.node_address);
-            return match pool
+            let answer = match pool
                 .watched(&placement.node_address, reads.get(client, req.clone()))
                 .await
             {
@@ -2053,6 +2150,7 @@ async fn read_object_meta(
                     Err(OsdPoolError::ConnectionFailed(e.to_string()))
                 }
             };
+            return (*at, answer);
         }
     });
     // Answers as they come. Any read quorum of them holds the newest
@@ -2061,10 +2159,18 @@ async fn read_object_meta(
     // waiting for the slowest copy (B21). "Not found" waits for every copy:
     // a copy that lacks the object may not have it yet (a replacement OSD
     // being filled), so it is the answer only when no copy has it.
+    //
+    // What counts toward the quorum is a position whose whole copy
+    // answered: a member being filled only with its source. Alone, its
+    // "nothing here" says nothing about what was written before it came,
+    // and counting it let a quorum made of blank members answer "not
+    // found", or a stale copy, for an object the others hold. What it does
+    // hold is real, and is taken whoever else answers.
     let quorum = meta_read_quorum(targets.len());
     let mut answers: futures::stream::FuturesUnordered<_> = asks.collect();
     let mut newest: Option<iolake_proto::metadata::ObjectMeta> = None;
     let mut deleted_at = 0u64;
+    let mut votes = ReadVotes::new(&targets);
     let mut answered = 0;
     let mut last_err: Option<OsdPoolError> = None;
     // Shards that came with the copies, of whichever object each holds.
@@ -2085,7 +2191,7 @@ async fn read_object_meta(
                 })
             })
     };
-    while let Some(answer) = futures::StreamExt::next(&mut answers).await {
+    while let Some((at, answer)) = futures::StreamExt::next(&mut answers).await {
         let live = |newest: &Option<iolake_proto::metadata::ObjectMeta>, deleted_at: u64| {
             newest
                 .as_ref()
@@ -2093,7 +2199,7 @@ async fn read_object_meta(
         };
         match answer {
             Ok((found, tombstone, small)) => {
-                answered += 1;
+                answered = votes.heard(at);
                 got.extend(small);
                 deleted_at = deleted_at.max(tombstone);
                 if let Some(o) = found
@@ -3688,6 +3794,8 @@ mod tests {
         finished: Arc<AtomicUsize>,
         /// GetObjectMetas calls answered.
         batch_calls: Arc<AtomicUsize>,
+        /// The stamp of the object it holds; 0: it holds nothing.
+        stamp: u64,
     }
 
     /// [`MetaOsd`]'s answer to one read.
@@ -3698,12 +3806,15 @@ mod tests {
             .map_or(0, |ms| ms.parse().unwrap());
         tokio::time::sleep(osd.delay + Duration::from_millis(extra)).await;
         osd.finished.fetch_add(1, SeqCst);
+        if osd.stamp == 0 {
+            return GetObjectMetaResponse::default();
+        }
         GetObjectMetaResponse {
             found: true,
             object: Some(ObjectMeta {
                 bucket: req.bucket,
                 key: req.key,
-                stamp: 1,
+                stamp: osd.stamp,
                 ..Default::default()
             }),
             ..Default::default()
@@ -3864,6 +3975,118 @@ mod tests {
         }
     }
 
+    /// An OSD holding the object at `stamp` (0: nothing), answering after
+    /// `ms`.
+    async fn holding(stamp: u64, ms: u64) -> std::net::SocketAddr {
+        serve(MetaOsd {
+            delay: Duration::from_millis(ms),
+            finished: Arc::default(),
+            batch_calls: Arc::default(),
+            stamp,
+        })
+        .await
+    }
+
+    /// `member` as a member being filled from OSD `n` at `source` (None:
+    /// gone, no address).
+    fn filled_from(
+        member: NodePlacement,
+        n: u8,
+        source: Option<std::net::SocketAddr>,
+    ) -> NodePlacement {
+        NodePlacement {
+            filling: true,
+            fill_from_node_id: vec![n; 16],
+            fill_from_address: source.map(|a| format!("http://{a}")).unwrap_or_default(),
+            ..member
+        }
+    }
+
+    /// A member being filled holds nothing of what was written before it
+    /// took its position: its "nothing here" is no vote. Here the newest
+    /// write is on the member it replaced and on a slow copy; the fast
+    /// answers are a copy that missed that write and the blank member. A
+    /// quorum of two counted those, and the read returned the old object.
+    #[tokio::test]
+    async fn a_member_being_filled_votes_only_with_the_member_it_replaced() {
+        let placements = vec![
+            placement(1, holding(1, 0).await),
+            filled_from(
+                placement(2, holding(0, 0).await),
+                9,
+                Some(holding(2, 200).await),
+            ),
+            placement(3, holding(2, 200).await),
+        ];
+        let pool = super::OsdPool::new();
+        let object = super::get_object_meta_from_any(&pool, &placements, "b", "k")
+            .await
+            .unwrap()
+            .expect("found");
+        assert_eq!(
+            object.stamp, 2,
+            "the read returned a copy a newer write replaced"
+        );
+    }
+
+    /// A placement group moved onto new members at every position: none of
+    /// them holds anything yet, and every object was "not found" until it
+    /// was copied. The members they replaced hold them.
+    #[tokio::test]
+    async fn objects_of_a_group_moved_whole_are_read_from_the_members_it_left() {
+        let mut placements = Vec::new();
+        for n in 1..=3u8 {
+            placements.push(filled_from(
+                placement(n, holding(0, 0).await),
+                10 + n,
+                Some(holding(1, 0).await),
+            ));
+        }
+        let pool = super::OsdPool::new();
+        let object = super::get_object_meta_from_any(&pool, &placements, "b", "k")
+            .await
+            .unwrap();
+        assert_eq!(object.expect("not found").stamp, 1);
+    }
+
+    /// With the member a blank one replaced gone, and the only copy that
+    /// could hold the object unreachable, the answer is "can't say", not
+    /// "not found": the two that answered are one copy that missed the
+    /// write and one that never had a chance to take it.
+    #[tokio::test]
+    async fn blank_members_alone_do_not_make_an_object_not_found() {
+        let gone: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let placements = vec![
+            filled_from(placement(1, holding(0, 0).await), 9, None),
+            placement(2, holding(0, 0).await),
+            placement(3, gone),
+        ];
+        let pool = super::OsdPool::new();
+        let read = super::get_object_meta_from_any(&pool, &placements, "b", "k").await;
+        assert!(
+            read.is_err(),
+            "answered {read:?} from one whole copy of three"
+        );
+    }
+
+    /// What a member being filled does hold is real (a write since it took
+    /// the position, or what the fill has copied), and is the answer even
+    /// before the member it replaced says anything.
+    #[tokio::test]
+    async fn what_a_member_being_filled_holds_is_read() {
+        let gone: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let placements = vec![
+            filled_from(placement(1, holding(3, 0).await), 9, Some(gone)),
+            placement(2, holding(3, 0).await),
+            placement(3, holding(3, 0).await),
+        ];
+        let pool = super::OsdPool::new();
+        let object = super::get_object_meta_from_any(&pool, &placements, "b", "k")
+            .await
+            .unwrap();
+        assert_eq!(object.expect("not found").stamp, 3);
+    }
+
     /// A metadata read answered by a quorum lets the slower copies' calls
     /// finish rather than cancel them: thousands of cancelled calls a
     /// second, answered all the same, made h2 close the connection (see
@@ -3875,6 +4098,7 @@ mod tests {
             delay: Duration::from_millis(ms),
             finished: Arc::clone(&finished),
             batch_calls: Arc::default(),
+            stamp: 1,
         };
         let placements = vec![
             placement(1, serve(osd(0)).await),
@@ -3912,6 +4136,7 @@ mod tests {
             delay: Duration::from_millis(20),
             finished: Arc::clone(&finished),
             batch_calls: Arc::clone(&batch_calls),
+            stamp: 1,
         })
         .await;
         let placements = vec![placement(1, addr)];
@@ -3958,6 +4183,7 @@ mod tests {
             delay: Duration::ZERO,
             finished: Arc::default(),
             batch_calls: Arc::default(),
+            stamp: 1,
         })
         .await;
         let link = slow_link(osd, Duration::from_millis(500)).await;

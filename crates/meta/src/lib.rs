@@ -240,9 +240,22 @@ fn raft_config(
         // Snapshots travel in chunks: small enough that one, JSON-encoded,
         // is far under the Raft RPC limit.
         snapshot_max_chunk_size: 512 * 1024,
+        install_snapshot_timeout: INSTALL_SNAPSHOT_TIMEOUT.as_millis() as u64,
         ..Default::default()
     }
 }
+
+/// How long the leader waits for a follower's answer to one chunk of a
+/// snapshot. The answer to the last chunk comes only once the follower has
+/// installed the snapshot, the whole database read back in, which takes
+/// minutes for one of many gigabytes. openraft's default is 200 ms: the
+/// leader gave up on that answer, sent the chunk again, was told the
+/// transfer it belonged to was over, and started the snapshot again from
+/// its first byte, each time, so a follower that needed a large snapshot
+/// was sent it without end. A follower that is gone fails the call at
+/// once (the connection), so this bounds only one that is connected and
+/// silent.
+const INSTALL_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// Run the metadata service until `shutdown` resolves. The caller is
 /// responsible for:
@@ -874,6 +887,15 @@ mod raft_config_tests {
             openraft::SnapshotPolicy::LogsSinceLast(1000)
         ));
         assert_eq!(c.max_in_snapshot_log_to_keep, 100);
+    }
+
+    /// The leader waits for a follower to install a snapshot, not the
+    /// 200 ms openraft allows by default: the last chunk is answered only
+    /// once the whole database is read back in.
+    #[test]
+    fn a_follower_is_given_time_to_install_a_snapshot() {
+        let c = super::raft_config(1000, 100, 500, 2000).validate().unwrap();
+        assert!(c.install_snapshot_timeout() >= std::time::Duration::from_secs(600));
     }
 
     /// The default timing, as openraft 0.9 applies it: a follower whose

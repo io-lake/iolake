@@ -10,6 +10,7 @@
 #      `gh workflow run release.yml -f version=<version>`)
 #        - version:    semver, no leading 'v' (e.g. 0.1.1)
 #        - prerelease: tick if this is an RC / beta
+#        - macos:      untick to release without the macOS binary
 #   Dispatching without step 1 fails at the push: the bump commit it would
 #   make is refused by main's rules, and nothing is tagged or built.
 #   A run that fails after tagging is finished by dispatching the same
@@ -62,6 +63,11 @@ on:
         required: false
         type: boolean
         default: false
+      macos:
+        description: "Build the macOS binary (untick to release without it)"
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: release-${{ github.event.inputs.version }}
@@ -228,6 +234,12 @@ jobs:
             target: aarch64-apple-darwin
             os: macos-15
             features: ""
+        # A release goes out without the macOS binary when asked to:
+        # 0.1.0-rc.5 did, as no hosted macOS runner could build ISA-L's
+        # arm64 assembly. The Linux binaries, the image and the chart
+        # are what production runs.
+        exclude:
+          - platform: ${{ !inputs.macos && 'darwin-arm64' || 'none' }}
     runs-on: ${{ matrix.os }}
     # null (macOS) runs on the runner itself.
     container: ${{ matrix.container || null }}
@@ -557,6 +569,11 @@ jobs:
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           IMG="${{ env.IMAGE }}:${TAG}"
+          if [ "${{ inputs.macos }}" = true ]; then
+            MACOS_ROW="| macOS Apple Silicon | \`iolake-aio-${TAG}-darwin-arm64\` |"
+          else
+            MACOS_ROW="| macOS | none in this release: run the container image, or build from source |"
+          fi
           cat > /tmp/header.md <<EOF
           ### Helm chart
 
@@ -593,7 +610,7 @@ jobs:
           |---|---|
           | Linux x86_64 | \`iolake-aio-${TAG}-linux-amd64\` |
           | Linux arm64  | \`iolake-aio-${TAG}-linux-arm64\`  |
-          | macOS Apple Silicon | \`iolake-aio-${TAG}-darwin-arm64\` |
+          ${MACOS_ROW}
 
           \`\`\`sh
           curl -LO https://github.com/${{ github.repository }}/releases/download/${TAG}/iolake-aio-${TAG}-linux-amd64

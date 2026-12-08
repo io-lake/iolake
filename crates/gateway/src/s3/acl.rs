@@ -132,9 +132,11 @@ pub(crate) fn acl_body_is_owner_only(body: &[u8], owner: &str) -> bool {
     let mut grant_id: Option<String> = None;
     let mut grant_other = false;
     let mut permission = String::new();
+    let mut text = String::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                text.clear();
                 path.push(String::from_utf8_lossy(e.local_name().as_ref()).into_owned());
                 if path.last().is_some_and(|n| n == "Grant") {
                     grant_id = None;
@@ -142,23 +144,28 @@ pub(crate) fn acl_body_is_owner_only(body: &[u8], owner: &str) -> bool {
                     permission.clear();
                 }
             }
-            Ok(Event::Text(t)) => {
-                let text = t
-                    .unescape()
-                    .map(|c| c.trim().to_string())
-                    .unwrap_or_default();
+            // An element's text comes in pieces (text, and each entity
+            // reference on its own): collected here, read at its end.
+            Ok(Event::Text(t)) => match t.decode() {
+                Ok(t) => text.push_str(&t),
+                Err(_) => return false,
+            },
+            Ok(Event::GeneralRef(r)) => match crate::s3::xml_reference(&r) {
+                Ok(t) => text.push_str(&t),
+                Err(_) => return false,
+            },
+            Ok(Event::End(_)) => {
+                let value = std::mem::take(&mut text).trim().to_string();
                 let n = path.len();
                 if n >= 2 && path[n - 2] == "Grantee" {
                     match path[n - 1].as_str() {
-                        "ID" => grant_id = Some(text),
+                        "ID" => grant_id = Some(value),
                         "URI" | "EmailAddress" => grant_other = true,
                         _ => {}
                     }
                 } else if path.last().is_some_and(|p| p == "Permission") {
-                    permission = text;
+                    permission = value;
                 }
-            }
-            Ok(Event::End(_)) => {
                 if path.pop().is_some_and(|n| n == "Grant") {
                     grants += 1;
                     if grant_other

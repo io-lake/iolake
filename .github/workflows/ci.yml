@@ -85,6 +85,21 @@ jobs:
       # laxer than the local command.
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # What deny.toml holds the dependency tree to: no crate with a RustSec
+  # advisory against it, no licence that can't ship in an Apache-2.0
+  # binary, nothing from outside crates.io. On the nightly run too, where
+  # a new advisory shows up without a code change.
+  deny:
+    name: dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features
+
   test:
     name: unit tests
     runs-on: ubuntu-24.04

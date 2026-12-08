@@ -572,7 +572,7 @@ jobs:
           if [ "${{ inputs.macos }}" = true ]; then
             MACOS_ROW="| macOS Apple Silicon | \`iolake-aio-${TAG}-darwin-arm64\` |"
           else
-            MACOS_ROW="| macOS | none in this release: run the container image, or build from source |"
+            MACOS_ROW="| macOS | none in this release: run the container image |"
           fi
           cat > /tmp/header.md <<EOF
           ### Helm chart

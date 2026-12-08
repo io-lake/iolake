@@ -104,6 +104,7 @@ async fn shard_target(meta: &MetaBlocks, loc: &ShardLocation) -> Result<NodePlac
         local_group: loc.local_group,
         // The block gateway moves shards over gRPC only (for now).
         te_segment: String::new(),
+        ..Default::default()
     })
 }
 

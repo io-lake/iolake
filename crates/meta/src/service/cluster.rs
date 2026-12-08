@@ -819,6 +819,19 @@ impl MetaService {
                     ec_local_parity as usize,
                     local_group_size as usize,
                 );
+                // A member still being filled, with the member that holds
+                // what was written before it took the position: a read
+                // asks both (`NodePlacement.filling`). The source is read
+                // whatever its admin state: a draining OSD still answers.
+                let fill = pg.filling.iter().find(|f| f.position as usize == pos);
+                let fill_from_address = fill
+                    .and_then(|f| {
+                        nodes_snap
+                            .iter()
+                            .find(|n| n.node_id.as_slice() == f.from.as_slice())
+                    })
+                    .map(|n| n.address.clone())
+                    .unwrap_or_default();
                 NodePlacement {
                     position: pos as u32,
                     node_id: osd_bytes.clone(),
@@ -827,6 +840,9 @@ impl MetaService {
                     shard_type: shard_type.into(),
                     local_group,
                     te_segment,
+                    filling: fill.is_some(),
+                    fill_from_node_id: fill.map(|f| f.from.clone()).unwrap_or_default(),
+                    fill_from_address,
                 }
             })
             .collect();

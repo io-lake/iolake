@@ -170,6 +170,7 @@ pub(crate) async fn read_packed_slice(
             disk_id: loc.disk_id.clone(),
             shard_type: loc.shard_type,
             local_group: loc.local_group,
+            ..Default::default()
         };
         let bytes = crate::osd_pool::read_shard_range_from_osd(
             &state.osd_pool,
@@ -1340,6 +1341,7 @@ impl StripeReader {
                     disk_id: shard_loc.disk_id.clone(),
                     shard_type: shard_loc.shard_type,
                     local_group: shard_loc.local_group,
+                    ..Default::default()
                 };
 
                 let shard_object_id = &stripe.object_id;
@@ -1591,6 +1593,7 @@ impl StripeReader {
                         disk_id: shard_loc.disk_id.clone(),
                         shard_type: shard_loc.shard_type,
                         local_group: shard_loc.local_group,
+                        ..Default::default()
                     };
                     let pool = &state.osd_pool;
                     let rdma = state.rdma.as_deref();

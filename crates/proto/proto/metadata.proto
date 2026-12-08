@@ -890,6 +890,16 @@ message NodePlacement {
     ShardType shard_type = 5;       // Type of shard
     uint32 local_group = 6;         // Local group index (for LRC)
     string te_segment = 7;          // OSD's Transfer Engine segment; empty if none
+
+    // The member is being filled (PlacementGroup.filling): it took this
+    // position with nothing of the PG's existing objects, and may still
+    // lack some. A read counts its answer toward the read quorum only
+    // together with the answer of the member it is filled from, which
+    // holds what was written before the change.
+    bool filling = 8;
+    // That member: empty when it is unregistered (gone for good).
+    bytes fill_from_node_id = 9;
+    string fill_from_address = 10;
 }
 
 // One call's answer inside another: its status code (0 for OK) and

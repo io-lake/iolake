@@ -1,5 +1,6 @@
 [package]
 name = "iolake-placement"
+publish = false
 description = "Data placement for IOLake: placement groups over copysets, and CRUSH 2.0"
 version.workspace = true
 edition.workspace = true

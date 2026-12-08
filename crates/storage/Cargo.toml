@@ -1,5 +1,6 @@
 [package]
 name = "iolake-storage"
+publish = false
 description = "Raw disk storage engine for IOLake"
 version.workspace = true
 edition.workspace = true

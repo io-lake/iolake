@@ -1,5 +1,6 @@
 [package]
 name = "iolake-block-gateway"
+publish = false
 description = "Block Storage Gateway for IOLake"
 version.workspace = true
 edition.workspace = true

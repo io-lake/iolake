@@ -1,5 +1,6 @@
 [package]
 name = "iolake-meta"
+publish = false
 description = "Metadata Service for IOLake"
 version.workspace = true
 edition.workspace = true

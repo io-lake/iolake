@@ -1,5 +1,6 @@
 [package]
 name = "iolake-auth"
+publish = false
 description = "Authentication and authorization for IOLake"
 version.workspace = true
 edition.workspace = true

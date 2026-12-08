@@ -1,5 +1,6 @@
 [package]
 name = "iolake-iceberg"
+publish = false
 description = "Iceberg REST Catalog for IOLake"
 version.workspace = true
 edition.workspace = true

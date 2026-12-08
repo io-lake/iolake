@@ -1,5 +1,6 @@
 [package]
 name = "iolake-unity-catalog"
+publish = false
 description = "Unity Catalog REST API for IOLake"
 version.workspace = true
 edition.workspace = true

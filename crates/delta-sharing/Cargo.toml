@@ -1,5 +1,6 @@
 [package]
 name = "iolake-delta-sharing"
+publish = false
 description = "Delta Sharing protocol server for IOLake"
 version.workspace = true
 edition.workspace = true

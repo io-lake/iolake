@@ -1,5 +1,6 @@
 [package]
 name = "iolake-aio"
+publish = false
 description = "IOLake all-in-one — single-command supervisor for meta + OSD + gateway"
 version.workspace = true
 edition.workspace = true

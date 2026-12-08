@@ -13,7 +13,12 @@ targets = [
 # Every RustSec advisory against a crate in Cargo.lock fails the check,
 # "unmaintained" and "unsound" included. An exception is listed here by
 # ID with why it can't be fixed yet.
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no fixed version; it is used across the workspace for timestamps, and moving off it is its own change" },
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml: fixed in 0.41, whose reader hands entity references over as separate events; the S3 XML parsers have to be ported to that, not just recompiled" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml, as above; NsReader is not used" },
+    { id = "RUSTSEC-2026-0600", reason = "kube's openssl-tls connector; kube is built with rustls-tls only" },
+]
 
 [licenses]
 # Licences a dependency may carry: ones that can ship inside an Apache-2.0
@@ -28,6 +33,12 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "CC0-1.0",
+    # xxhash-rust: Boost, permissive, no terms on binaries.
+    "BSL-1.0",
+    # libbz2-rs-sys: the bzip2 licence, BSD-like.
+    "bzip2-1.0.6",
+    # webpki-roots: the licence of Mozilla's root certificate list (data).
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 

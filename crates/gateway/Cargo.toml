@@ -1,5 +1,6 @@
 [package]
 name = "iolake-gateway"
+publish = false
 description = "S3 API Gateway for IOLake"
 version.workspace = true
 edition.workspace = true

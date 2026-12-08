@@ -7,9 +7,10 @@ erasure-coded, topology-aware storage core, with data-lake catalogs and
 block volumes built on the same core.
 
 **0.1 is the first public release, and an early one.** S3 and the storage
-core have been through a 48-hour soak under faults, a multi-host chaos suite
-and the ceph s3-tests; the data lake APIs and block are previews, and file is
-planned. Admin API and CLI details may still change between 0.x releases;
+core went through a 48-hour soak under faults and a multi-host chaos suite
+at the first release candidate (0.1.0-rc.1); neither has been run again on
+the candidates since. The ceph s3-tests are run on every candidate. The
+data lake APIs and block are previews, and file is planned. Admin API and CLI details may still change between 0.x releases;
 an upgrade from one release to the next, one node at a time, is supported
 from the start. What exists is listed feature by feature in
 **[features](https://iolake.dev/latest/features/)**, what comes next
@@ -32,7 +33,7 @@ The all-in-one binary runs meta, an OSD and the gateway in one process,
 for a laptop, a demo or a smoke test (not for production):
 
 ```sh
-VERSION=v0.1.0-rc.1
+VERSION=v0.1.0-rc.4
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')            # linux | darwin
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 curl -L -o iolake-aio \
@@ -55,7 +56,7 @@ For a cluster, use the Helm chart and the image
 `ghcr.io/io-lake/iolake:<tag>`:
 
 ```sh
-helm install iolake oci://ghcr.io/io-lake/charts/iolake --version 0.1.0-rc.1 -f values.yaml
+helm install iolake oci://ghcr.io/io-lake/charts/iolake --version 0.1.0-rc.4 -f values.yaml
 ```
 
 Installation, administration and the APIs are covered in the

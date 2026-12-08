@@ -1,5 +1,6 @@
 [package]
 name = "iolake-meta-store"
+publish = false
 description = "Raft-based metadata storage for IOLake"
 version.workspace = true
 edition.workspace = true

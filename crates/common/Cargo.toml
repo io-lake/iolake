@@ -1,5 +1,6 @@
 [package]
 name = "iolake-common"
+publish = false
 description = "Common types and utilities for IOLake"
 version.workspace = true
 edition.workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "iolake-block"
+publish = false
 description = "Block storage layer for IOLake"
 version.workspace = true
 edition.workspace = true

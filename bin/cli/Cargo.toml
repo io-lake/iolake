@@ -1,5 +1,6 @@
 [package]
 name = "iolake-cli"
+publish = false
 description = "Management CLI for IOLake: a SigV4 client of the gateway's admin API"
 version.workspace = true
 edition.workspace = true

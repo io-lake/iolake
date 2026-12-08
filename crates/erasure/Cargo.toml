@@ -1,5 +1,6 @@
 [package]
 name = "iolake-erasure"
+publish = false
 description = "Erasure coding for IOLake: MDS on ISA-L, LRC"
 version.workspace = true
 edition.workspace = true

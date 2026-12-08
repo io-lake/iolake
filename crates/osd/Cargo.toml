@@ -1,5 +1,6 @@
 [package]
 name = "iolake-osd"
+publish = false
 description = "Object Storage Daemon for IOLake"
 version.workspace = true
 edition.workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "iolake-proto"
+publish = false
 description = "Protocol buffer definitions for IOLake"
 version.workspace = true
 edition.workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "iolake-install"
+publish = false
 description = "Sets a host up to run IOLake's services under systemd"
 version.workspace = true
 edition.workspace = true

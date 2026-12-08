@@ -1,5 +1,6 @@
 [package]
 name = "iolake-io-bench"
+publish = false
 description = "Micro-bench comparing pread vs io_uring for IOLake's storage I/O paths"
 version.workspace = true
 edition.workspace = true

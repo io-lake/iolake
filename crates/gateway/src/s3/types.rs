@@ -3,6 +3,21 @@
 use super::*;
 
 /// Query parameters for list objects
+/// The text an entity or character reference stands for (`&amp;`, `&#38;`,
+/// `&#x26;`), for the readers that walk a body event by event: the XML
+/// reader hands text and references over as separate events, so each
+/// appends both to what it is collecting. A reference XML does not define
+/// is an error: nothing declares entities in a request.
+pub(crate) fn xml_reference(reference: &quick_xml::events::BytesRef<'_>) -> Result<String, String> {
+    if let Some(c) = reference.resolve_char_ref().map_err(|e| e.to_string())? {
+        return Ok(c.to_string());
+    }
+    let name = reference.decode().map_err(|e| e.to_string())?;
+    quick_xml::escape::resolve_predefined_entity(&name)
+        .map(str::to_string)
+        .ok_or_else(|| format!("unknown entity &{name};"))
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct ListObjectsParams {
     /// If present, a bucket tagging request.
@@ -767,8 +782,9 @@ impl DeleteObjectsRequest {
                     text.clear();
                 }
                 Event::Text(t) => {
-                    text.push_str(&t.unescape().map_err(|e| e.to_string())?);
+                    text.push_str(&t.decode().map_err(|e| e.to_string())?);
                 }
+                Event::GeneralRef(r) => text.push_str(&xml_reference(&r)?),
                 Event::CData(t) => {
                     text.push_str(&String::from_utf8_lossy(&t.into_inner()));
                 }

@@ -3898,6 +3898,11 @@ mod tests {
                         .unary(MetaOsdBatch { osd, calls }, req)
                         .await
                     }
+                    // The probe of an OSD whose call runs long
+                    // (`answers`): this one answers it.
+                    "/objectio.storage.StorageService/GetStatus" => {
+                        tonic::Status::unimplemented("no status").into_http()
+                    }
                     other => panic!("MetaOsd asked {other}"),
                 })
             })

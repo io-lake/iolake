@@ -234,7 +234,11 @@ pub fn parse(body: &[u8]) -> SelectResult<SelectRequest> {
                 text.insert(key, String::new());
             }
             Event::Text(t) => cur.push_str(
-                &t.unescape()
+                &t.decode()
+                    .map_err(|e| malformed(format!("bad text in the request: {e}")))?,
+            ),
+            Event::GeneralRef(r) => cur.push_str(
+                &crate::s3::xml_reference(&r)
                     .map_err(|e| malformed(format!("bad text in the request: {e}")))?,
             ),
             Event::CData(t) => cur.push_str(

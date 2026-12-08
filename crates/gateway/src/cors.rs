@@ -227,7 +227,10 @@ impl CorsConfiguration {
                     text.clear();
                 }
                 Event::Empty(_) => return Err(malformed()),
-                Event::Text(t) => text.push_str(&t.unescape().map_err(|_| malformed())?),
+                Event::Text(t) => text.push_str(&t.decode().map_err(|_| malformed())?),
+                Event::GeneralRef(r) => {
+                    text.push_str(&crate::s3::xml_reference(&r).map_err(|_| malformed())?);
+                }
                 Event::CData(t) => {
                     text.push_str(std::str::from_utf8(&t.into_inner()).map_err(|_| malformed())?)
                 }

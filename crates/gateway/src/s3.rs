@@ -1315,6 +1315,50 @@ mod s3_tests {
         assert!(!parsed.quiet);
     }
 
+    /// Entity and character references are part of the text they sit in,
+    /// wherever they sit; one XML does not define is an error.
+    #[test]
+    fn references_in_a_key_are_the_characters_they_stand_for() {
+        let body = "<Delete><Object><Key>&lt;a&#38;b&#x26;c&gt; &quot;d&apos;</Key></Object>\
+            <Object><Key>&amp;</Key></Object></Delete>";
+        let parsed = DeleteObjectsRequest::parse(body.as_bytes()).expect("parse");
+        let keys: Vec<&str> = parsed.objects.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(keys, ["<a&b&c> \"d'", "&"]);
+        assert!(
+            DeleteObjectsRequest::parse(b"<Delete><Object><Key>a&nbsp;b</Key></Object></Delete>")
+                .is_err()
+        );
+    }
+
+    /// A grantee's id is all of its text: one written around a reference is
+    /// not the owner because its last piece is.
+    #[test]
+    fn an_acl_grantee_is_read_whole() {
+        let acl = |id: &str| {
+            format!(
+                "<AccessControlPolicy><AccessControlList><Grant><Grantee><ID>{id}</ID></Grantee>\
+                 <Permission>FULL_CONTROL</Permission></Grant></AccessControlList>\
+                 </AccessControlPolicy>"
+            )
+        };
+        assert!(crate::s3::acl_body_is_owner_only(
+            acl("owner").as_bytes(),
+            "owner"
+        ));
+        assert!(crate::s3::acl_body_is_owner_only(
+            acl("o&#119;ner").as_bytes(),
+            "owner"
+        ));
+        assert!(!crate::s3::acl_body_is_owner_only(
+            acl("other&amp;owner").as_bytes(),
+            "owner"
+        ));
+        assert!(!crate::s3::acl_body_is_owner_only(
+            acl("other").as_bytes(),
+            "owner"
+        ));
+    }
+
     // ── XML the gateway sends ─────────────────────────────────────────────
 
     /// An object key is whatever the client named it, and it ends up inside a

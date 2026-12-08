@@ -162,3 +162,49 @@ fn an_escaped_sub_resource_name_is_refused_not_run_as_something_else() {
     )
     .expect(200);
 }
+
+/// Authorization and the handlers each pick the operation from the
+/// sub-resource, in their own order: `POST /k?uploadId=X&select` was
+/// authorized as a read and completed a multipart upload. A request naming two
+/// sub-resources is refused, so there is no order to disagree about.
+#[test]
+fn a_request_naming_two_sub_resources_is_refused() {
+    let c = Cluster::start();
+    c.request("PUT", "/two", b"").expect_ok();
+    c.request("PUT", "/two/k", b"x").expect_ok();
+
+    for (method, path) in [
+        ("POST", "/two/k?uploadId=abc&select&select-type=2"),
+        ("POST", "/two/k?select&select-type=2&uploadId=abc"),
+        ("POST", "/two/k?uploads&grep"),
+        ("PUT", "/two/k?uploadId=abc&partNumber=1&acl"),
+        ("PUT", "/two/k?tagging&retention"),
+        ("GET", "/two/k?uploadId=abc&tagging"),
+        ("DELETE", "/two/k?tagging&uploadId=abc"),
+        ("PUT", "/two?policy&tagging"),
+        ("PUT", "/two?lifecycle&versioning"),
+        ("GET", "/two?policy&versions"),
+        ("DELETE", "/two?policy&lifecycle"),
+        ("POST", "/two?delete&grep"),
+    ] {
+        let r = c.request(method, path, b"");
+        assert_eq!(r.status, 400, "{method} {path}: {}", r.text());
+        assert!(
+            r.text().contains("<Code>InvalidRequest</Code>"),
+            "{method} {path}: {}",
+            r.text()
+        );
+    }
+
+    // One sub-resource with the parameters that qualify it is an ordinary
+    // request, and so is the same sub-resource named twice.
+    c.request("GET", "/two?versions&prefix=k&max-keys=5", b"")
+        .expect(200);
+    c.request("GET", "/two?uploads&max-uploads=5", b"")
+        .expect(200);
+    c.request("GET", "/two/k?tagging&versionId=null", b"")
+        .expect(200);
+    c.request("GET", "/two?list-type=2&prefix=k", b"")
+        .expect(200);
+    c.request("GET", "/two/k", b"").expect(200);
+}

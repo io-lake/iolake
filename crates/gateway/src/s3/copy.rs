@@ -105,7 +105,11 @@ pub(crate) async fn upload_part_copy_internal(
             auth_result,
             &crate::authz::AuthzRequest {
                 method: &Method::GET,
-                action: "s3:GetObject",
+                action: if source_version.is_some() {
+                    "s3:GetObjectVersion"
+                } else {
+                    "s3:GetObject"
+                },
                 bucket: source_bucket,
                 key: Some(source_key),
                 scope_key: source_key,

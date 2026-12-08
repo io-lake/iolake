@@ -95,6 +95,49 @@ impl BucketPolicy {
         Ok(policy)
     }
 
+    /// Parse a policy someone is about to store, and refuse what it says
+    /// that would never take effect.
+    ///
+    /// [`Self::from_json`] accepts a document evaluation can read. Two
+    /// things it reads and then never acts on are refused here instead of
+    /// stored: a statement written with `NotAction` or `NotResource` (not
+    /// implemented), and a condition on an `aws:` or `s3:` key no request
+    /// supplies. A `Deny` conditioned on `aws:Referer` was accepted and
+    /// denied nothing; whoever wrote it believed otherwise.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_json`], and for either of the above.
+    pub fn from_json_to_store(json: &str) -> Result<Self, serde_json::Error> {
+        let policy = Self::from_json(json)?;
+        let raw: serde_json::Value = serde_json::from_str(json)?;
+        let statements = match raw.get("Statement") {
+            Some(serde_json::Value::Array(a)) => a.clone(),
+            Some(one) => vec![one.clone()],
+            None => Vec::new(),
+        };
+        for st in &statements {
+            for element in ["NotAction", "NotResource"] {
+                if st.get(element).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "{element} is not supported; name the actions and resources with Action and Resource"
+                    )));
+                }
+            }
+        }
+        if let Some(key) = policy
+            .statements
+            .iter()
+            .filter_map(|s| s.condition.as_ref())
+            .find_map(Conditions::unsupplied_key)
+        {
+            return Err(serde::de::Error::custom(format!(
+                "condition key {key:?} is not supported: no request carries it, so the condition would never hold"
+            )));
+        }
+        Ok(policy)
+    }
+
     /// Whether this policy makes the bucket public, as AWS defines it: some
     /// statement allows everyone (`"*"`) and no condition pins it to fixed
     /// callers (source IPs short of the whole internet, source ARNs or
@@ -728,7 +771,54 @@ impl<'a> Operator<'a> {
     }
 }
 
+/// The `aws:` and `s3:` condition keys a request can carry. Keys of other
+/// namespaces (`obio:`, `sts:`, `iceberg:`, `kms:`, an identity provider's
+/// claims) are their own services' to define.
+const SUPPLIED_KEYS: &[&str] = &[
+    "aws:CurrentTime",
+    "aws:EpochTime",
+    "aws:PrincipalAccount",
+    "aws:PrincipalArn",
+    "aws:SecureTransport",
+    "aws:SourceAccount",
+    "aws:SourceArn",
+    "aws:SourceIp",
+    "aws:SourceVpce",
+    "aws:username",
+    "s3:RequestObjectTagKeys",
+    "s3:prefix",
+    "s3:x-amz-acl",
+    "s3:x-amz-content-sha256",
+    "s3:x-amz-copy-source",
+    "s3:x-amz-metadata-directive",
+    "s3:x-amz-object-lock-legal-hold",
+    "s3:x-amz-object-lock-mode",
+    "s3:x-amz-server-side-encryption",
+    "s3:x-amz-server-side-encryption-aws-kms-key-id",
+    "s3:x-amz-server-side-encryption-customer-algorithm",
+    "s3:x-amz-storage-class",
+];
+
+/// Condition keys that carry a tag's name after the slash.
+const SUPPLIED_KEY_PREFIXES: &[&str] = &["s3:ExistingObjectTag/", "s3:RequestObjectTag/"];
+
 impl Conditions {
+    /// The first `aws:` or `s3:` condition key here that no request
+    /// supplies, if any.
+    pub fn unsupplied_key(&self) -> Option<&str> {
+        self.0
+            .values()
+            .flat_map(HashMap::keys)
+            .map(String::as_str)
+            .find(|key| {
+                (key.starts_with("aws:") || key.starts_with("s3:"))
+                    && !SUPPLIED_KEYS.contains(key)
+                    && !SUPPLIED_KEY_PREFIXES
+                        .iter()
+                        .any(|p| key.len() > p.len() && key.starts_with(p))
+            })
+    }
+
     /// The first operator in these conditions that isn't IAM's, if any.
     pub fn unknown_operator(&self) -> Option<&str> {
         self.0
@@ -2345,5 +2435,57 @@ mod arn_spelling_tests {
             decide(policy, "arn:obio:iam::a:user/u", "iam:GetUser", "*"),
             PolicyDecision::Allow
         );
+    }
+
+    #[test]
+    fn a_policy_to_store_is_refused_what_would_never_take_effect() {
+        let with =
+            |statement: &str| format!(r#"{{"Version":"2012-10-17","Statement":[{statement}]}}"#);
+        let refused = |statement: &str| {
+            BucketPolicy::from_json_to_store(&with(statement))
+                .expect_err(statement)
+                .to_string()
+        };
+        // Keys no request carries.
+        for key in [
+            "aws:Referer",
+            "s3:VersionId",
+            "aws:UserAgent",
+            "s3:max-keys",
+            "s3:ExistingObjectTag/",
+        ] {
+            let e = refused(&format!(
+                r#"{{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:obio:s3:::b/*","Condition":{{"StringEquals":{{"{key}":"x"}}}}}}"#
+            ));
+            assert!(e.contains(key), "{e}");
+        }
+        // NotAction and NotResource.
+        let e = refused(
+            r#"{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","NotAction":"s3:PutObject","Resource":"arn:obio:s3:::b/*"}"#,
+        );
+        assert!(e.contains("NotAction"), "{e}");
+        let e = refused(
+            r#"{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":"arn:obio:s3:::b/*","NotResource":"arn:obio:s3:::b/keep/*"}"#,
+        );
+        assert!(e.contains("NotResource"), "{e}");
+
+        // Keys a request does carry, and other services' keys, are stored.
+        for key in [
+            "aws:SourceIp",
+            "aws:SecureTransport",
+            "s3:prefix",
+            "s3:x-amz-server-side-encryption",
+            "s3:ExistingObjectTag/team",
+            "s3:RequestObjectTag/team",
+            "obio:PrincipalGroup",
+            "iceberg:namespace",
+            "sts:ExternalId",
+            "accounts.example.com:sub",
+        ] {
+            BucketPolicy::from_json_to_store(&with(&format!(
+                r#"{{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:obio:s3:::b/*","Condition":{{"StringLike":{{"{key}":"x"}}}}}}"#
+            )))
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
     }
 }

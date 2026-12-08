@@ -800,8 +800,8 @@ pub fn validate_session_from_headers(headers: &HeaderMap) -> Option<SessionInfo>
     open_session(token_b64)
 }
 
-/// Refuse a request made with a console session of a tenant that is
-/// disabled or no longer exists, within the same bound as a key of it
+/// Refuse a request made with a console session whose access key is gone, or
+/// of a tenant that is disabled or no longer exists, within the same bound as a key of it
 /// ([`crate::auth_middleware::AuthState::admit_tenant`]). A session is
 /// signed and carries its tenant, so without this it outlived the tenant's
 /// disabling by up to its 24 hours.
@@ -824,17 +824,45 @@ pub async fn session_tenant_gate(
     if !signs_in_or_out
         && !signed
         && let Some(session) = validate_session_from_headers(request.headers())
-        && let Err(e) = auth
+    {
+        if let Err(e) = auth
             .admit_tenant(
                 &session.tenant,
                 &format!("console session of user {}", session.user),
             )
             .await
-    {
-        return e.into_response();
+        {
+            return e.into_response();
+        }
+        // A session opened with an access key lasts no longer than the key:
+        // deleting or disabling the key (or its user, whose keys go with it)
+        // ends the session within the bound a request signed with the key is
+        // refused in. A single sign-on session has no key; it ends when it
+        // expires or its tenant is closed.
+        if session.access_key != SSO_SESSION_KEY {
+            match auth.fetch_credential(&session.access_key).await {
+                Ok(cred) if cred.user_id == session.user => {}
+                Ok(_) | Err(crate::auth_middleware::AuthError::AccessDenied(_)) => {
+                    tracing::warn!(
+                        "refused console session of user {}: its access key {} is gone",
+                        session.user,
+                        session.access_key
+                    );
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        "The session's access key no longer exists; sign in again",
+                    )
+                        .into_response();
+                }
+                Err(e) => return e.into_response(),
+            }
+        }
     }
     next.run(request).await
 }
+
+/// What a single sign-on session carries in place of an access key.
+pub(crate) const SSO_SESSION_KEY: &str = "oidc";
 
 /// Equal, compared in time that doesn't depend on where they differ.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -2184,6 +2212,23 @@ mod session_gate_tests {
         );
     }
 
+    /// The access key every test session is opened with, as the gateway
+    /// last read it: `user`'s.
+    fn key_of(auth: &AuthState, user: &str) {
+        auth.credential_cache.write().insert(
+            "AKID".to_string(),
+            crate::auth_middleware::CachedCredential {
+                access_key_id: "AKID".into(),
+                secret_access_key: "secret".into(),
+                user_id: user.into(),
+                user_arn: "arn".into(),
+                tenant: String::new(),
+                scope: None,
+                cached_at: std::time::Instant::now(),
+            },
+        );
+    }
+
     async fn status(router: axum::Router, method: &str, path: &str, tenant: &str) -> StatusCode {
         let (session, _) = mint_session("u1", "AKID", tenant, "arn", tenant.is_empty());
         let request = axum::http::Request::builder()
@@ -2198,6 +2243,7 @@ mod session_gate_tests {
     #[tokio::test]
     async fn a_session_of_a_disabled_tenant_is_refused_and_restored_with_it() {
         let auth = auth_state();
+        key_of(&auth, "u1");
         tenant(&auth, "acme", false);
         let s = status(gated(&auth, None), "GET", "/_admin/buckets", "acme").await;
         assert_eq!(s, StatusCode::FORBIDDEN);
@@ -2207,10 +2253,26 @@ mod session_gate_tests {
     }
 
     #[tokio::test]
-    async fn a_system_session_asks_nothing() {
+    async fn a_system_session_asks_only_for_its_key() {
         let auth = auth_state();
+        key_of(&auth, "u1");
         let s = status(gated(&auth, None), "GET", "/_admin/buckets", "").await;
         assert_eq!(s, StatusCode::OK);
+    }
+
+    /// The key a session was opened with now belongs to nobody, or to
+    /// someone else: the session is over. A key meta can't be asked about
+    /// is unknown, not gone.
+    #[tokio::test]
+    async fn a_session_ends_with_its_key() {
+        let auth = auth_state();
+        key_of(&auth, "someone-else");
+        let s = status(gated(&auth, None), "GET", "/_admin/buckets", "").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        let unreachable = auth_state();
+        let s = status(gated(&unreachable, None), "GET", "/_admin/buckets", "").await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

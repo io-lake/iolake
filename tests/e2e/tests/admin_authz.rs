@@ -227,6 +227,73 @@ fn a_scoped_key_cannot_use_the_admin_api() {
     }
 }
 
+/// The system administrator's scoped key is no administrator either.
+///
+/// The gate most IAM routes use took the system admin before it looked at the
+/// key's scope, so a read-only key confined to one bucket, minted from the
+/// admin user, could create and attach policies, manage KMS keys and add
+/// replication targets.
+#[test]
+fn the_system_admins_scoped_key_cannot_use_the_admin_api() {
+    let c = Cluster::start();
+    c.request("PUT", "/ws-admin", b"").expect_ok();
+
+    let users = c.request("GET", "/_admin/users", b"");
+    users.expect_ok();
+    let users = users.json();
+    let list = users["users"].as_array().unwrap_or_else(|| {
+        users
+            .as_array()
+            .unwrap_or_else(|| panic!("no user list: {users}"))
+    });
+    let admin_id = list
+        .iter()
+        .find(|u| u["arn"].as_str().is_some_and(|a| a.ends_with("user/admin")))
+        .unwrap_or_else(|| panic!("no admin user in {users}"))["user_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let scoped = c.json(
+        "POST",
+        &format!("/_admin/users/{admin_id}/access-keys"),
+        json!({"scope": "s3://ws-admin/", "operation": "R"}),
+    );
+    scoped.expect_ok();
+    let v = scoped.json();
+    let (sak, ssk) = (
+        v["access_key_id"].as_str().unwrap().to_string(),
+        v["secret_access_key"].as_str().unwrap().to_string(),
+    );
+
+    let policy = json!({
+        "name": "all",
+        "policy": {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["s3:*"], "Resource": ["*"]}
+        ]}
+    })
+    .to_string();
+    let attached = format!("/_admin/policies/attached?user_id={admin_id}");
+    for (method, path, body) in [
+        ("POST", "/_admin/policies", policy.as_str()),
+        ("GET", "/_admin/policies", ""),
+        ("GET", attached.as_str(), ""),
+        ("GET", "/_admin/kms/keys", ""),
+        ("POST", "/_admin/kms/keys", "{}"),
+        ("GET", "/_admin/users", ""),
+    ] {
+        let r = c.request_as(method, path, body.as_bytes(), &sak, &ssk);
+        assert_eq!(
+            r.status,
+            403,
+            "the admin's scoped key reached {method} {path}: {}",
+            r.text()
+        );
+    }
+    // It still reads the bucket it is confined to.
+    c.request_as("GET", "/ws-admin?list-type=2", b"", &sak, &ssk)
+        .expect(200);
+}
+
 /// A scoped key still works on its own bucket, and nowhere else.
 ///
 /// The counterpart to the test above: refusing everything would also pass it.

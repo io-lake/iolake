@@ -34,7 +34,7 @@ for a laptop, a demo or a smoke test (not for production):
 
 ```sh
 VERSION=v0.1.0-rc.5
-OS=linux
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')            # linux | darwin
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 curl -L -o iolake-aio \
   "https://github.com/io-lake/iolake/releases/download/${VERSION}/iolake-aio-${VERSION}-${OS}-${ARCH}"
@@ -42,10 +42,8 @@ chmod +x iolake-aio
 ./iolake-aio --data ~/iolake-data
 ```
 
-Release binaries exist for `linux-amd64` and `linux-arm64`. 0.1.0-rc.5
-has none for macOS (its build machine no longer assembles ISA-L's arm64
-code): on a Mac, run the container image,
-`ghcr.io/io-lake/iolake:v0.1.0-rc.5`. On start it prints the S3 endpoint
+Release binaries exist for `linux-amd64`, `linux-arm64` and
+`darwin-arm64`. On start it prints the S3 endpoint
 (`http://localhost:9000`), the console (`/_console/`) and the admin
 access key. Then:
 
@@ -86,8 +84,11 @@ What each covers: [skills/README.md](skills/README.md).
 ## Building from source
 
 ```sh
-# macOS
+# macOS. The two lines after brew have ISA-L build its portable code:
+# Apple's assembler rejects the arm64 assembly its configure would pick.
 brew install autoconf automake libtool llvm protobuf
+printf 'ac_cv_build=arm-apple-darwin\nac_cv_host=arm-apple-darwin\n' > ~/.iolake-config.site
+export CONFIG_SITE=~/.iolake-config.site
 # Ubuntu / Debian (nasm on x86_64 only)
 sudo apt-get install build-essential nasm autoconf automake libtool libclang-dev protobuf-compiler
 

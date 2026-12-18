@@ -84,7 +84,8 @@ What each covers: [skills/README.md](skills/README.md).
 ## Building from source
 
 ```sh
-# macOS. The two lines after brew have ISA-L build its portable code:
+# macOS. The two lines after brew are for Apple Silicon only (skip them on
+# Intel); they have ISA-L build its portable code:
 # Apple's assembler rejects the arm64 assembly its configure would pick.
 brew install autoconf automake libtool llvm protobuf
 printf 'ac_cv_build=arm-apple-darwin\nac_cv_host=arm-apple-darwin\n' > ~/.iolake-config.site
